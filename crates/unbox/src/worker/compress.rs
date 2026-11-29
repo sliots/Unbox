@@ -1,8 +1,11 @@
-//! Compression: `unbox --worker --compress <zip|7z> --output <file> --list <file>`.
-//! The listed files and folders are packed (folders recursively, links skipped) into a
-//! temporary file next to the output, which is renamed into place once complete.
+//! Compression: `unbox --worker --compress <zip|7z> --output <file> --list <file>`
+//! [`--level 0|1|5|9`] [`--volume <bytes>`] [`--password-stdin` [`--encrypt-names`]]
+//! [`--update`]. The listed files and folders are packed (folders recursively, links
+//! skipped) into a temporary file next to the output, which is renamed into place once
+//! complete. With `--update` the output is an existing archive: its entries are copied
+//! over (same-named ones replaced) and the new archive takes its place.
 
-use super::callbacks::{InFileStream, Progress};
+use super::callbacks::{InFileStream, OpenCallback, Progress};
 use super::control::control;
 use super::sevenzip::*;
 use super::ComApartment;
@@ -81,9 +84,87 @@ fn collect(items: &[PathBuf]) -> Result<Vec<Entry>, String> {
     Ok(out)
 }
 
+/// The archive being written: one file, or volumes of `size` bytes each
+/// (`<temp>.001`, `<temp>.002` …). 7-Zip seeks back to finish headers, so a write may
+/// land in an earlier volume.
+struct Volumes {
+    temp: PathBuf,
+    /// 0: a single file.
+    size: u64,
+    files: Vec<File>,
+    pos: u64,
+    len: u64,
+}
+
+fn volume_path(base: &Path, index: usize) -> PathBuf {
+    let mut name = base.as_os_str().to_owned();
+    name.push(format!(".{:03}", index + 1));
+    PathBuf::from(name)
+}
+
+impl Volumes {
+    fn path(&self, index: usize) -> PathBuf {
+        if self.size == 0 {
+            self.temp.clone()
+        } else {
+            volume_path(&self.temp, index)
+        }
+    }
+
+    fn file(&mut self, index: usize) -> std::io::Result<&mut File> {
+        while self.files.len() <= index {
+            let path = self.path(self.files.len());
+            self.files.push(std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?);
+        }
+        Ok(&mut self.files[index])
+    }
+
+    fn write(&mut self, mut data: &[u8]) -> std::io::Result<()> {
+        while !data.is_empty() {
+            let (index, offset, room) = match self.pos.checked_div(self.size) {
+                None => (0, self.pos, data.len() as u64),
+                Some(index) => (index as usize, self.pos % self.size, self.size - self.pos % self.size),
+            };
+            let n = room.min(data.len() as u64) as usize;
+            let file = self.file(index)?;
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(&data[..n])?;
+            self.pos += n as u64;
+            data = &data[n..];
+        }
+        self.len = self.len.max(self.pos);
+        Ok(())
+    }
+
+    fn set_size(&mut self, size: u64) -> std::io::Result<()> {
+        self.len = size;
+        if self.size == 0 {
+            return self.file(0)?.set_len(size);
+        }
+        let needed = size.div_ceil(self.size).max(1) as usize;
+        while self.files.len() > needed {
+            self.files.pop();
+            let _ = std::fs::remove_file(self.path(self.files.len()));
+        }
+        for index in 0..needed {
+            let length = (size - (index as u64 * self.size).min(size)).min(self.size);
+            self.file(index)?.set_len(length)?;
+        }
+        Ok(())
+    }
+
+    fn paths(&self) -> Vec<PathBuf> {
+        (0..self.files.len().max(1)).map(|i| self.path(i)).collect()
+    }
+}
+
 #[implement(IOutStream)]
 struct OutFile {
-    file: Mutex<File>,
+    volumes: Arc<Mutex<Volumes>>,
+}
+
+fn io_hr(e: std::io::Error) -> HRESULT {
+    e.raw_os_error().map(|c| hr_from_win32(c as u32)).unwrap_or(E_FAIL)
 }
 
 impl ISequentialOutStream_Impl for OutFile_Impl {
@@ -95,49 +176,49 @@ impl ISequentialOutStream_Impl for OutFile_Impl {
             return E_ABORT;
         }
         let buffer: &[u8] = if size == 0 { &[] } else { std::slice::from_raw_parts(data as *const u8, size as usize) };
-        match self.file.lock().unwrap().write_all(buffer) {
+        match self.volumes.lock().unwrap().write(buffer) {
             Ok(()) => {
                 if !processed.is_null() {
                     *processed = size;
                 }
                 S_OK
             }
-            Err(e) => e.raw_os_error().map(|c| hr_from_win32(c as u32)).unwrap_or(E_FAIL),
+            Err(e) => io_hr(e),
         }
     }
 }
 
 impl IOutStream_Impl for OutFile_Impl {
     unsafe fn Seek(&self, offset: i64, origin: u32, new_position: *mut u64) -> HRESULT {
-        let target = match origin {
-            0 if offset >= 0 => SeekFrom::Start(offset as u64),
-            0 => return hr_from_win32(131),
-            1 => SeekFrom::Current(offset),
-            2 => SeekFrom::End(offset),
+        let mut volumes = self.volumes.lock().unwrap();
+        let base = match origin {
+            0 => 0,
+            1 => volumes.pos as i64,
+            2 => volumes.len as i64,
             _ => return E_INVALIDARG,
         };
-        match self.file.lock().unwrap().seek(target) {
-            Ok(position) => {
-                if !new_position.is_null() {
-                    *new_position = position;
-                }
-                S_OK
-            }
-            Err(e) => e.raw_os_error().map(|c| hr_from_win32(c as u32)).unwrap_or(E_FAIL),
+        let Some(target) = base.checked_add(offset).filter(|t| *t >= 0) else { return hr_from_win32(131) };
+        volumes.pos = target as u64;
+        if !new_position.is_null() {
+            *new_position = target as u64;
         }
+        S_OK
     }
 
     unsafe fn SetSize(&self, size: u64) -> HRESULT {
-        match self.file.lock().unwrap().set_len(size) {
+        match self.volumes.lock().unwrap().set_size(size) {
             Ok(()) => S_OK,
-            Err(e) => e.raw_os_error().map(|c| hr_from_win32(c as u32)).unwrap_or(E_FAIL),
+            Err(e) => io_hr(e),
         }
     }
 }
 
-#[implement(IArchiveUpdateCallback)]
+#[implement(IArchiveUpdateCallback, ICryptoGetTextPassword2)]
 struct UpdateCallback {
+    /// Entries of the existing archive that are kept (`--update`), copied as they are.
+    kept: Vec<u32>,
     entries: Arc<Vec<Entry>>,
+    password: Option<String>,
     progress: Progress,
     total: std::sync::atomic::AtomicU64,
     current: AtomicU32,
@@ -163,15 +244,16 @@ impl IArchiveUpdateCallback_Impl for UpdateCallback_Impl {
         S_OK
     }
 
-    unsafe fn GetUpdateItemInfo(&self, _index: u32, new_data: *mut i32, new_props: *mut i32, index_in_archive: *mut u32) -> HRESULT {
+    unsafe fn GetUpdateItemInfo(&self, index: u32, new_data: *mut i32, new_props: *mut i32, index_in_archive: *mut u32) -> HRESULT {
+        let old = self.kept.get(index as usize).copied();
         if !new_data.is_null() {
-            *new_data = 1;
+            *new_data = old.is_none() as i32;
         }
         if !new_props.is_null() {
-            *new_props = 1;
+            *new_props = old.is_none() as i32;
         }
         if !index_in_archive.is_null() {
-            *index_in_archive = u32::MAX;
+            *index_in_archive = old.unwrap_or(u32::MAX);
         }
         S_OK
     }
@@ -181,7 +263,8 @@ impl IArchiveUpdateCallback_Impl for UpdateCallback_Impl {
             return E_POINTER;
         }
         std::ptr::write(value, PropVariant::default());
-        let Some(entry) = self.entries.get(index as usize) else { return E_INVALIDARG };
+        let Some(index) = (index as usize).checked_sub(self.kept.len()) else { return S_OK };
+        let Some(entry) = self.entries.get(index) else { return E_INVALIDARG };
         let value = &mut *value;
         match prop_id {
             prop::PATH => value.set_string(&entry.name),
@@ -205,8 +288,9 @@ impl IArchiveUpdateCallback_Impl for UpdateCallback_Impl {
         if !control().check() {
             return E_ABORT;
         }
-        let Some(entry) = self.entries.get(index as usize) else { return E_INVALIDARG };
-        self.current.store(index, Ordering::Relaxed);
+        let Some(new) = (index as usize).checked_sub(self.kept.len()) else { return S_OK };
+        let Some(entry) = self.entries.get(new) else { return E_INVALIDARG };
+        self.current.store(new as u32, Ordering::Relaxed);
         if entry.is_dir {
             return S_OK;
         }
@@ -228,6 +312,24 @@ impl IArchiveUpdateCallback_Impl for UpdateCallback_Impl {
     }
 }
 
+impl ICryptoGetTextPassword2_Impl for UpdateCallback_Impl {
+    unsafe fn CryptoGetTextPassword2(&self, defined: *mut i32, password: *mut *mut u16) -> HRESULT {
+        if defined.is_null() || password.is_null() {
+            return E_POINTER;
+        }
+        *password = std::ptr::null_mut();
+        *defined = self.password.is_some() as i32;
+        if let Some(text) = &self.password {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            *password = alloc_bstr(&wide);
+            if (*password).is_null() {
+                return E_OUTOFMEMORY;
+            }
+        }
+        S_OK
+    }
+}
+
 #[derive(Default)]
 struct Args {
     format: String,
@@ -235,6 +337,14 @@ struct Args {
     list: String,
     temp: String,
     dll: String,
+    /// 0 (store), 1, 5 or 9.
+    level: u32,
+    /// Volume size in bytes; 0 for one file.
+    volume: u64,
+    password: bool,
+    encrypt_names: bool,
+    /// Add to the existing archive at `output`.
+    update: bool,
 }
 
 fn fail(message: impl Into<String>) -> i32 {
@@ -242,21 +352,49 @@ fn fail(message: impl Into<String>) -> i32 {
     1
 }
 
-/// Rename the finished temporary file to `wanted`, or to `wanted (2)` … when taken.
-fn commit(temp: &Path, wanted: &Path) -> Option<PathBuf> {
+/// Rename the finished temporary file(s) to `wanted`, or to `wanted (2)` … when taken.
+/// Volumes become `wanted.001`, `wanted.002` …
+fn commit(temps: &[PathBuf], wanted: &Path, volumes: bool) -> Option<PathBuf> {
     let parent = wanted.parent()?;
     let name = wanted.file_name()?.to_string_lossy().into_owned();
+    let taken = |p: &Path| if volumes { (0..temps.len()).any(|i| volume_path(p, i).exists()) } else { p.exists() };
     for _ in 0..5 {
-        let target = unbox_core::naming::unique_target_file(parent, &name, |p| p.exists());
-        if std::fs::rename(temp, &target).is_ok() {
-            return Some(target);
+        let target = unbox_core::naming::unique_target_file(parent, &name, taken);
+        let finals: Vec<PathBuf> = if volumes { (0..temps.len()).map(|i| volume_path(&target, i)).collect() } else { vec![target] };
+        let mut moved = 0;
+        while moved < temps.len() && std::fs::rename(&temps[moved], &finals[moved]).is_ok() {
+            moved += 1;
+        }
+        if moved == temps.len() {
+            return finals.into_iter().next();
+        }
+        // Put back what was moved and try the next name.
+        for i in 0..moved {
+            let _ = std::fs::rename(&finals[i], &temps[i]);
         }
     }
     None
 }
 
+/// Open the existing archive for `--update`: the reader (which also writes the new
+/// version), its entry count, and the stream it reads.
+fn open_existing(lib: &SevenZip, handler: &str, path: &Path) -> Result<(IInArchive, u32, IInStream, IArchiveOpenCallback), String> {
+    let display = path.display();
+    let stream = InFileStream::open(&path.to_string_lossy(), true).ok_or_else(|| format!("无法打开「{display}」。"))?;
+    let reader = lib.by_name(handler).and_then(|f| lib.create_reader(&f.class_id)).ok_or("7z.dll 不支持读取这个格式。")?;
+    let (callback, _) = OpenCallback::create(&path.to_string_lossy(), None);
+    let max_check = 1u64 << 20;
+    let mut count = 0u32;
+    let opened = unsafe { reader.Open(stream.as_raw(), &max_check, callback.as_raw()) } == S_OK
+        && unsafe { reader.GetNumberOfItems(&mut count) }.is_ok();
+    if !opened {
+        return Err(format!("无法读取「{display}」：它可能已损坏、不是 {} 格式，或文件名已加密。", handler.to_uppercase()));
+    }
+    Ok((reader, count, stream, callback))
+}
+
 pub fn run(raw: &[OsString]) -> i32 {
-    let mut args = Args::default();
+    let mut args = Args { level: 5, ..Default::default() };
     let mut iter = raw.iter().map(|a| a.to_string_lossy().into_owned());
     let mut managed = false;
     while let Some(arg) = iter.next() {
@@ -266,6 +404,11 @@ pub fn run(raw: &[OsString]) -> i32 {
             "--list" => args.list = iter.next().unwrap_or_default(),
             "--temp" => args.temp = iter.next().unwrap_or_default(),
             "--dll" => args.dll = iter.next().unwrap_or_default(),
+            "--level" => args.level = iter.next().and_then(|v| v.parse().ok()).unwrap_or(5).min(9),
+            "--volume" => args.volume = iter.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--password-stdin" => args.password = true,
+            "--encrypt-names" => args.encrypt_names = true,
+            "--update" => args.update = true,
             "--managed" => managed = true,
             _ => {}
         }
@@ -275,6 +418,14 @@ pub fn run(raw: &[OsString]) -> i32 {
     }
     control().listen(managed);
     let _com = ComApartment::init();
+    let password = if args.password {
+        match control().take_secret(std::time::Duration::from_secs(30)) {
+            Some(password) if !password.is_empty() => Some(password),
+            _ => return fail("没有收到压缩密码"),
+        }
+    } else {
+        None
+    };
 
     let list: CompressList = match std::fs::read(&args.list).ok().and_then(|t| serde_json::from_slice(&t).ok()) {
         Some(list) => list,
@@ -303,52 +454,112 @@ pub fn run(raw: &[OsString]) -> i32 {
     };
     let Some(lib) = SevenZip::load(&dll) else { return fail(format!("无法加载 7z.dll：{dll}")) };
     let handler = if args.format.eq_ignore_ascii_case("7z") { "7z" } else { "zip" };
-    let Some(writer) = lib.by_name(handler).and_then(|f| lib.create_writer(&f.class_id)) else {
-        return fail(format!("7z.dll 不支持写入 {handler}"));
+    let output = PathBuf::from(&args.output);
+
+    // `--update`: the existing archive's reader writes the new version; its entries are
+    // kept unless a new entry has the same name.
+    let mut existing = None;
+    let mut kept = Vec::new();
+    let writer = if args.update {
+        let (reader, count, stream, callback) = match open_existing(&lib, handler, &output) {
+            Ok(opened) => opened,
+            Err(message) => return fail(message),
+        };
+        let replaced: std::collections::HashSet<String> = entries.iter().map(|e| unbox_core::fold(&e.name)).collect();
+        for index in 0..count {
+            let path = item_property(&reader, index, prop::PATH).as_string().unwrap_or_default();
+            if !replaced.contains(&unbox_core::fold(&path.replace('/', "\\"))) {
+                kept.push(index);
+            }
+        }
+        let Ok(writer) = reader.cast::<IOutArchive>() else { return fail(format!("7z.dll 不支持修改 {handler} 压缩包")) };
+        existing = Some((reader, stream, callback));
+        writer
+    } else {
+        match lib.by_name(handler).and_then(|f| lib.create_writer(&f.class_id)) {
+            Some(writer) => writer,
+            None => return fail(format!("7z.dll 不支持写入 {handler}")),
+        }
     };
     if let Ok(props) = writer.cast::<IArchiveSetProperties>() {
+        // One call: a handler resets its options at the start of every call.
         let threads = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
-        for (name, number) in [("x", 5), ("mt", threads)] {
-            let name = crate::win::wide(name);
-            let names = [name.as_ptr()];
+        let mut settings: Vec<(&str, PropVariant)> = Vec::new();
+        let number = |name: &'static str, n: u32| {
             let mut value = PropVariant::default();
-            value.set_u32(number);
-            unsafe {
-                let _ = props.SetProperties(names.as_ptr(), &value, 1);
+            value.set_u32(n);
+            (name, value)
+        };
+        settings.push(number("x", args.level));
+        settings.push(number("mt", threads));
+        if password.is_some() {
+            let mut value = PropVariant::default();
+            if handler == "zip" {
+                value.set_string("AES256");
+                settings.push(("em", value));
+            } else {
+                value.set_bool(args.encrypt_names);
+                settings.push(("he", value));
             }
+        }
+        let names: Vec<Vec<u16>> = settings.iter().map(|(n, _)| crate::win::wide(n)).collect();
+        let name_ptrs: Vec<*const u16> = names.iter().map(|n| n.as_ptr()).collect();
+        let values: Vec<PropVariant> = settings.into_iter().map(|(_, v)| v).collect();
+        let hr = unsafe { props.SetProperties(name_ptrs.as_ptr(), values.as_ptr(), values.len() as u32) };
+        if hr != S_OK {
+            return fail(format!("压缩选项无效（0x{:08X}）。", hr.0 as u32));
         }
     }
 
-    let output = PathBuf::from(&args.output);
     let Some(parent) = output.parent().filter(|p| p.is_dir()) else { return fail("目标文件夹不存在") };
     let temp =
         if args.temp.is_empty() { parent.join(format!(".unbox_compress_{}.tmp", std::process::id())) } else { PathBuf::from(&args.temp) };
-    let file = match std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&temp) {
-        Ok(file) => file,
-        Err(e) => return fail(format!("无法在「{}」创建压缩文件：{e}", parent.display())),
-    };
-    let out: IOutStream = OutFile { file: Mutex::new(file) }.into();
+    let volume = if args.update { 0 } else { args.volume };
+    let volumes = Arc::new(Mutex::new(Volumes { temp: temp.clone(), size: volume, files: Vec::new(), pos: 0, len: 0 }));
+    if let Err(e) = volumes.lock().unwrap().file(0) {
+        return fail(format!("无法在「{}」创建压缩文件：{e}", parent.display()));
+    }
+    let out: IOutStream = OutFile { volumes: volumes.clone() }.into();
     let unreadable = Arc::new(Mutex::new(None));
+    let total_items = (kept.len() + entries.len()) as u32;
     let callback: IArchiveUpdateCallback = UpdateCallback {
+        kept,
         entries: entries.clone(),
+        password,
         progress: Progress::new(Phase::Outer, true),
         total: std::sync::atomic::AtomicU64::new(bytes),
         current: AtomicU32::new(0),
         unreadable: unreadable.clone(),
     }
     .into();
-    let hr = unsafe { writer.UpdateItems(out.as_raw(), entries.len() as u32, callback.as_raw()) };
+    let hr = unsafe { writer.UpdateItems(out.as_raw(), total_items, callback.as_raw()) };
     drop(callback);
     drop(writer);
     drop(out);
+    if let Some((reader, stream, callback)) = existing.take() {
+        unsafe {
+            let _ = reader.Close();
+        }
+        drop((reader, stream, callback));
+    }
+    let temps = {
+        let mut volumes = volumes.lock().unwrap();
+        volumes.files.clear(); // Close every volume before it is renamed.
+        volumes.paths()
+    };
+    let discard = || {
+        for path in &temps {
+            let _ = std::fs::remove_file(path);
+        }
+    };
 
     if control().canceled() {
-        let _ = std::fs::remove_file(&temp);
+        discard();
         control().send(&WorkerEvent::Canceled);
         return 0;
     }
     if hr != S_OK {
-        let _ = std::fs::remove_file(&temp);
+        discard();
         let detail = match unreadable.lock().unwrap().take() {
             Some(path) => format!("无法读取「{path}」（可能正被其他程序占用）。"),
             None if hr == hr_from_win32(112) => "目标磁盘空间不足。".to_string(),
@@ -356,14 +567,30 @@ pub fn run(raw: &[OsString]) -> i32 {
         };
         return fail(format!("{detail}已删除未完成的压缩文件。"));
     }
-    match commit(&temp, &output) {
+    let committed = if args.update {
+        // Replaces the old archive in one step (MoveFileEx with REPLACE_EXISTING).
+        std::fs::rename(&temp, &output).is_ok().then(|| output.clone())
+    } else {
+        commit(&temps, &output, volume != 0)
+    };
+    match committed {
         Some(path) => {
-            control().send(&WorkerEvent::Compressed { path: path.to_string_lossy().into_owned(), files, bytes });
+            control().send(&WorkerEvent::Compressed {
+                path: path.to_string_lossy().into_owned(),
+                files,
+                bytes,
+                volumes: if volume != 0 { temps.len() as u32 } else { 0 },
+                updated: args.update,
+            });
             0
         }
         None => {
-            let _ = std::fs::remove_file(&temp);
-            fail("无法把压缩文件改成目标名称。")
+            discard();
+            fail(if args.update {
+                "无法用新版本替换原压缩包（可能正被其他程序占用）。"
+            } else {
+                "无法把压缩文件改成目标名称。"
+            })
         }
     }
 }

@@ -37,12 +37,6 @@ pub struct RecycleResult {
     pub items: Vec<RecycleItem>,
 }
 
-impl RecycleResult {
-    pub fn failed(message: String) -> Self {
-        RecycleResult { success: false, message, items: Vec::new() }
-    }
-}
-
 fn fail(path: &str, detail: impl Into<String>, bin_unavailable: bool) -> RecycleItem {
     RecycleItem { path: path.into(), recycled: false, bin_unavailable, detail: detail.into(), recycled_to: String::new() }
 }

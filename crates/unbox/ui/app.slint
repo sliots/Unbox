@@ -14,6 +14,12 @@ export struct PreviewRow {
     is-dir: bool,
 }
 
+// One remembered password in the password book.
+export struct PasswordRow {
+    text: string,
+    detail: string,
+}
+
 export struct EncodingChoice {
     label: string,
     samples: string,
@@ -23,7 +29,7 @@ export struct EncodingChoice {
 export enum TaskState { running, paused, verifying, done, warning, failed }
 
 // Which prompt is shown in the window.
-export enum PromptKind { none, password, invalid-names, encoding, recycle-notice, budget, preview }
+export enum PromptKind { none, password, invalid-names, encoding, recycle-notice, budget, preview, pack, passwords }
 
 // Colours of the 1.x WPF window (ApplyWin11Theme).
 global Theme {
@@ -221,6 +227,27 @@ component Radio inherits Rectangle {
 }
 
 // 28 px input box (password / number).
+// A label and a row of radio buttons (one compression option).
+component OptionRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <[string]> choices;
+    in property <int> selected;
+    in property <bool> enabled: true;
+    callback picked(int);
+    spacing: 10px;
+    opacity: root.enabled ? 1 : 0.45;
+    Text { text: root.label; width: 56px; font-size: 12px; color: Theme.subtext; vertical-alignment: center; }
+    for choice[i] in root.choices: Radio {
+        text: choice;
+        checked: root.selected == i;
+        clicked => {
+            if root.enabled {
+                root.picked(i);
+            }
+        }
+    }
+}
+
 component InputBox inherits Rectangle {
     in-out property <string> text;
     in property <InputType> input-type: InputType.text;
@@ -432,6 +459,23 @@ export component AppWindow inherits Window {
     callback salvage();
     // ----- Preview (pick the entries to extract) -----
     in property <[PreviewRow]> preview-rows;
+    // Compression options ("压缩…").
+    in-out property <int> pack-format;
+    in-out property <int> pack-level: 2;
+    in-out property <int> pack-volume;
+    in-out property <string> pack-password;
+    in-out property <string> pack-password2;
+    in-out property <bool> pack-encrypt-names;
+    in property <string> pack-target;
+    in property <bool> pack-updating;
+    callback pack-pick-existing();
+    callback pack-new-archive();
+    callback pack-format-changed();
+    // The password book.
+    in property <[PasswordRow]> password-rows;
+    callback password-remove(int);
+    callback password-add();
+    callback passwords-reveal(bool);
     callback preview-toggle(int);
     callback preview-all(bool);
     callback queue-remove(int);
@@ -457,6 +501,8 @@ export component AppWindow inherits Window {
         : root.prompt == PromptKind.recycle-notice ? recycle-sheet.preferred-height
         : root.prompt == PromptKind.budget ? budget-sheet.preferred-height
         : root.prompt == PromptKind.preview ? preview-sheet.preferred-height
+        : root.prompt == PromptKind.pack ? pack-sheet.preferred-height
+        : root.prompt == PromptKind.passwords ? passwords-sheet.preferred-height
         : 0px;
     // A prompt replaces the main view, so it alone decides the height (an expanded
     // details view must not leave empty space below the prompt).
@@ -1008,7 +1054,7 @@ export component AppWindow inherits Window {
                 accepted => { root.prompt-accepted(); }
                 dismissed => { root.prompt-dismissed(); }
                 Text {
-                    text: "解压并逐项校验成功后，源压缩包会移入回收站。分卷压缩包会整组移入；TAR 等缺少内容校验的格式会在回收前额外核对摘要。";
+                    text: "解压并逐项校验成功后，源压缩包会移入回收站，随时可以还原。分卷压缩包会整组移入；网络位置等没有回收站的地方，源压缩包会保留，不会被删除。";
                     font-size: 12px;
                     color: Theme.text;
                     wrap: word-wrap;
@@ -1115,6 +1161,194 @@ export component AppWindow inherits Window {
                     text: root.prompt-error;
                     font-size: 12px;
                     color: Theme.red;
+                }
+            }
+
+            pack-sheet := PromptSheet {
+                width: root.content-width;
+                visible: root.prompt == PromptKind.pack;
+                submit: root.prompt-submit;
+                accepted => { root.prompt-accepted(); }
+                dismissed => { root.prompt-dismissed(); }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: root.pack-target;
+                        font-size: 12px;
+                        color: Theme.text;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: root.pack-updating ? "改为新建" : "添加到已有压缩包…";
+                        font-size: 12px;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                if root.pack-updating {
+                                    root.pack-new-archive();
+                                } else {
+                                    root.pack-pick-existing();
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 14px; }
+                OptionRow {
+                    label: "格式";
+                    choices: ["ZIP", "7Z"];
+                    selected: root.pack-format;
+                    enabled: !root.pack-updating;
+                    picked(i) => {
+                        root.pack-format = i;
+                        root.pack-format-changed();
+                    }
+                }
+                Rectangle { height: 10px; }
+                OptionRow {
+                    label: "压缩级别";
+                    choices: ["仅存储", "快速", "标准", "最高"];
+                    selected: root.pack-level;
+                    picked(i) => { root.pack-level = i; }
+                }
+                Rectangle { height: 10px; }
+                OptionRow {
+                    label: "分卷";
+                    choices: ["不分卷", "100 MB", "700 MB", "1 GB", "4 GB"];
+                    selected: root.pack-updating ? 0 : root.pack-volume;
+                    enabled: !root.pack-updating;
+                    picked(i) => { root.pack-volume = i; }
+                }
+                Rectangle { height: 14px; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "密码"; width: 56px; font-size: 12px; color: Theme.subtext; vertical-alignment: center; }
+                    InputBox { input-type: password; text <=> root.pack-password; }
+                }
+                Rectangle { height: 8px; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "确认密码"; width: 56px; font-size: 12px; color: Theme.subtext; vertical-alignment: center; }
+                    InputBox {
+                        input-type: password;
+                        text <=> root.pack-password2;
+                        accepted => { root.prompt-accepted(); }
+                    }
+                }
+                Rectangle { height: 8px; }
+                HorizontalLayout {
+                    padding-left: 66px;
+                    Check {
+                        text: "同时加密文件名（仅 7Z）";
+                        enabled: root.pack-format == 1 && root.pack-password != "";
+                        checked <=> root.pack-encrypt-names;
+                    }
+                }
+                Text {
+                    height: root.pack-format == 0 && root.pack-password != "" ? self.preferred-height + 8px : 0px;
+                    vertical-alignment: bottom;
+                    text: "ZIP 使用 AES-256 加密，Windows 自带的解压打不开，需要用 Unbox、7-Zip 等工具解压。";
+                    font-size: 11px;
+                    color: Theme.subtext;
+                    wrap: word-wrap;
+                    visible: self.height > 0px;
+                }
+                Text {
+                    height: root.prompt-error == "" ? 0px : self.preferred-height + 8px;
+                    vertical-alignment: bottom;
+                    text: root.prompt-error;
+                    font-size: 12px;
+                    color: Theme.red;
+                    wrap: word-wrap;
+                }
+            }
+
+            passwords-sheet := PromptSheet {
+                width: root.content-width;
+                visible: root.prompt == PromptKind.passwords;
+                submit: root.prompt-submit;
+                dismiss: root.prompt-dismiss;
+                accepted => { root.prompt-accepted(); }
+                dismissed => { root.prompt-dismissed(); }
+                Text { text: root.prompt-detail; font-size: 12px; color: Theme.text; wrap: word-wrap; }
+                Rectangle { height: 8px; }
+                Check {
+                    text: "显示密码";
+                    checked <=> root.prompt-remember;
+                    toggled(shown) => { root.passwords-reveal(shown); }
+                }
+                Rectangle { height: 8px; }
+                Rectangle {
+                    height: 240px;
+                    background: Theme.card;
+                    border-color: Theme.border;
+                    border-width: 1px;
+                    border-radius: 4px;
+                    clip: true;
+                    if root.password-rows.length == 0: Text {
+                        text: "密码本是空的";
+                        font-size: 12px;
+                        color: Theme.subtext;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    ListView {
+                        for row[i] in root.password-rows: Rectangle {
+                            height: 26px;
+                            background: hover.has-hover ? Theme.hover : transparent;
+                            hover := TouchArea { }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 10px;
+                                Text {
+                                    text: row.text;
+                                    font-size: 12px;
+                                    color: Theme.text;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                Text { text: row.detail; font-size: 11px; color: Theme.subtext; vertical-alignment: center; }
+                                Text {
+                                    text: "删除";
+                                    font-size: 12px;
+                                    color: Theme.accent;
+                                    vertical-alignment: center;
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.password-remove(i); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 10px; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    InputBox {
+                        active: root.prompt == PromptKind.passwords;
+                        input-type: root.prompt-remember ? InputType.text : InputType.password;
+                        text <=> root.prompt-input;
+                        accepted => { root.password-add(); }
+                    }
+                    PushButton {
+                        text: "添加";
+                        clicked => { root.password-add(); }
+                    }
+                }
+                Text {
+                    height: root.prompt-error == "" ? 0px : self.preferred-height + 8px;
+                    vertical-alignment: bottom;
+                    text: root.prompt-error;
+                    font-size: 12px;
+                    color: Theme.red;
+                    wrap: word-wrap;
                 }
             }
 

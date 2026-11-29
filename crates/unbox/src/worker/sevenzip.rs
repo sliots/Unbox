@@ -254,6 +254,7 @@ pub mod prop {
 
 pub mod ask {
     pub const EXTRACT: i32 = 0;
+    pub const TEST: i32 = 1;
 }
 
 pub mod op_result {

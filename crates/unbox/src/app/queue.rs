@@ -32,9 +32,16 @@ pub struct Job {
     /// List the entries first and extract only the ones picked.
     #[serde(default)]
     pub preview: bool,
-    /// Not an extraction: pack `archive` (and `with`) into a new `zip` / `7z` archive.
+    /// Not an extraction: pack `archive` (and `with`) into a new `zip` / `7z` archive;
+    /// `ask` shows the compression options first.
     #[serde(default)]
     pub compress: Option<String>,
+    /// Not an extraction: only check that the archive is intact.
+    #[serde(default)]
+    pub test: bool,
+    /// Not an archive task: the password book window (never queued).
+    #[serde(default)]
+    pub passwords: bool,
     /// More items packed into the same archive (selected together in Explorer).
     #[serde(default)]
     pub with: Vec<PathBuf>,

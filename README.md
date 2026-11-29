@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/sliots/Unbox/releases">
-    <img src="https://img.shields.io/badge/Version-v2.0.14-00C853?style=for-the-badge&logo=github&labelColor=000000" alt="Release">
+    <img src="https://img.shields.io/badge/Version-v2.0.15-00C853?style=for-the-badge&logo=github&labelColor=000000" alt="Release">
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows_11_%7C_10-0078D4?style=for-the-badge&logo=windows&labelColor=000000" alt="Platform">
   <img src="https://img.shields.io/badge/Core-Rust_%7C_Slint-B7410E?style=for-the-badge&logo=rust&labelColor=000000" alt="Core">
@@ -40,17 +40,18 @@
 |:--|:--|:--|
 | 外壳 | WPF / .NET 10（需安装桌面运行时） | **Rust + Slint**（Skia 渲染），`unbox.exe` 自带 VC++ 运行库，无需额外安装 |
 | 解压核心 | 独立 C++ `UnzipWorker.exe` | 同一个 `unbox.exe --worker` 子进程，仍隔离加载 7z.dll，并由任务对象托管 |
-| 文件关联 | PowerShell 脚本 + `安装与卸载.cmd` | `unbox register / unregister / status`，图标内嵌在 exe 中；右键菜单只加一个**折叠的“Unbox”子菜单**——压缩包上：解压 / 解压到当前文件夹 / 选择要解压的文件… / 压缩为 ZIP / 压缩为 7Z / Unbox 设置；其他文件和文件夹上：压缩为 ZIP / 压缩为 7Z / Unbox 设置（Windows 11 在“显示更多选项”里） |
-| 压缩 | — | 右键“压缩为 ZIP / 7Z”，同时选中的多个文件和文件夹压成一个包（单项以它的名字命名，多项以所在文件夹命名，重名自动加 ` (2)`），进度显示在同一个窗口里；先写临时文件，完成后才改名，取消或失败不留半成品；命令行 `unbox compress` |
+| 文件关联 | PowerShell 脚本 + `安装与卸载.cmd` | `unbox register / unregister / status`，图标内嵌在 exe 中；右键菜单只加一个**折叠的“Unbox”子菜单**——压缩包上：解压 / 解压到当前文件夹 / 选择要解压的文件… / 测试压缩包 / 压缩为 ZIP / 压缩为 7Z / 压缩… / Unbox 设置；其他文件和文件夹上：压缩为 ZIP / 压缩为 7Z / 压缩… / Unbox 设置（Windows 11 在“显示更多选项”里） |
+| 压缩 | — | 右键“压缩为 ZIP / 7Z”，同时选中的多个文件和文件夹压成一个包（单项以它的名字命名，多项以所在文件夹命名，重名自动加 ` (2)`），进度显示在同一个窗口里；先写临时文件，完成后才改名，取消或失败不留半成品。右键“**压缩…**”可选格式、压缩级别（仅存储 / 快速 / 标准 / 最高）、**密码**（ZIP 用 AES-256，7Z 可同时加密文件名）、**分卷**（100 MB / 700 MB / 1 GB / 4 GB），或**添加到已有的 ZIP / 7Z**（同名文件被替换，新版本写完才替换原包）；命令行 `unbox compress` |
 | 只解一部分 | — | 右键“选择要解压的文件…”或**按住 Shift 双击**，先以目录树列出内容（大小、勾选框，文件夹可整体勾选），只解压勾选的文件；只解了一部分时不会把压缩包移入回收站（命令行 `--only <文字>`） |
 | 多个压缩包 | 每个一个窗口 | 一次打开多个（多选后回车或右键解压，或解压途中再双击一个）时**在同一个窗口里依次解压**，显示“2/5”；窗口底部的“接下来还有 N 个”可展开队列，把某个提到下一个或移出队列；标题栏的关闭按钮会放弃整个队列 |
 | 分发 | 手动下载便携包 | GitHub Actions 自动构建、测试、发布；**支持 Scoop 安装** |
 | 进度 | — | 解分卷时显示“分卷 3/7”，解内层压缩包时显示“第 2 层”；速度按 2 秒窗口平均，曲线不再来回摆动；剩余时间平稳倒数，按“45 秒 / 2 分 10 秒 / 21 分钟”分档显示 |
-| 性能 | — | `.tar.gz` / `.tgz` / `.tar.zst` 等**一遍解完**，中间的 tar 只在内存里流过、不写磁盘；回收前的摘要复核和“来自网络”标记多线程进行（复核时显示百分比）；大文件预先分配磁盘空间，小文件写入合并，同一目录下的文件不再重复校验父目录；按 CPU 核数多线程解码 |
+| 性能 | — | `.tar.gz` / `.tgz` / `.tar.zst` 等**一遍解完**，中间的 tar 只在内存里流过、不写磁盘；“来自网络”标记多线程写入；写完的文件交给后台线程关闭（杀毒软件在关闭时扫描，小文件很多时不再卡住解压）；回收前不再把解出的文件重读一遍；大文件预先分配磁盘空间，小文件写入合并，同一目录下的文件不再重复校验父目录；按 CPU 核数多线程解码 |
 | 套娃压缩包 | — | 解出来只有一个文件且按内容判断是压缩包（不看后缀名，跳过 docx / apk 等文档与安装包）时继续解开，最多 4 层；内层压缩包与源包同等对待：默认保留在解压结果里，勾选“移入回收站”时一并回收 |
 | 分卷 | — | `.7z.001` / `.zip.001` 等编号分卷**直接跨卷读取**，不再先拼出一份完整副本；打开任意一卷（`.002`、`.part3.rar`、`.z01`、`.r00`）都会从首卷开始；缺卷时直接指出缺的是哪一卷；勾选“移入回收站”时回收全部分卷 |
+| 测试 | — | 右键“**测试压缩包**”：逐个解码校验所有文件但不写入磁盘，报告是否完好、哪些文件有误（命令行 `unbox test`） |
 | 命令行 | — | `unbox extract <压缩包>` 无窗口解压（同一条校验与提交路径） |
-| 密码 | 手动输入 | **先自动尝试**压缩包名、**密码本**里用过的密码（按成功次数排序）、逐级向上每一层文件夹名及其按空格拆出的词，猜中直接解压；手动输入且解压成功的密码自动记入密码本（按当前 Windows 用户加密保存，`unbox passwords` 查看、清空）；都不对再询问，输错可重试；手动输入的密码会在多个文件上验证，个别文件损坏不会被误判成密码错误，连错 3 次且都像数据损坏时会提示压缩包可能已损坏；内层压缩包要密码时可以选“保留，不解这一层”，外层内容照常交付 |
+| 密码 | 手动输入 | **先自动尝试**压缩包名、**密码本**里用过的密码（按成功次数排序）、逐级向上每一层文件夹名及其按空格拆出的词，猜中直接解压；手动输入且解压成功的密码自动记入密码本（按当前 Windows 用户加密保存；右键“Unbox 设置 › **管理密码本…**”可查看、添加、删除、清空，命令行 `unbox passwords`）；都不对再询问，输错可重试；手动输入的密码会在多个文件上验证，个别文件损坏不会被误判成密码错误，连错 3 次且都像数据损坏时会提示压缩包可能已损坏；内层压缩包要密码时可以选“保留，不解这一层”，外层内容照常交付 |
 | 出错时 | 只显示错误 | 完整显示错误说明，可**复制详情**；压缩包损坏（CRC / 数据错误、`.tar.gz` 尾部截断）时可以**保留已解出的文件**，数据有误的文件会被点名，源压缩包始终保留（命令行 `--salvage`）；空间不足时写明需要多少、可用多少，并可**换个位置解压** |
 
 ### 界面
@@ -59,7 +60,7 @@
 - **Skia 渲染**：文字与图形抗锯齿清晰，使用 CPU 光栅化，不依赖显卡驱动，虚拟机与远程桌面同样可用。
 - **小任务不弹窗**：与资源管理器的复制对话框一样，解压超过 1 秒才显示窗口；需要输入密码、选择编码或出错时立即显示。成功完成后窗口立即关闭。
 - **默认静音**：完成时不播放提示音。
-- **右键菜单里改设置**：压缩包右键 → Unbox → Unbox 设置，可直接开关“完成时播放提示音”“解压成功后把压缩包移入回收站”“解压完成后打开文件夹”“自动解开套娃压缩包”“记住成功使用的密码”，菜单上显示当前是“开”还是“关”；也可以清空密码本。命令行等价于 `unbox settings toggle <名称>`，不再需要手改 JSON。
+- **右键菜单里改设置**：压缩包右键 → Unbox → Unbox 设置，可直接开关“完成时播放提示音”“解压成功后把压缩包移入回收站”“解压完成后打开文件夹”“自动解开套娃压缩包”“记住成功使用的密码”，菜单上显示当前是“开”还是“关”；“管理密码本…”打开密码本窗口。命令行等价于 `unbox settings toggle <名称>`，不再需要手改 JSON。
 - **详细信息展开/折叠**：窗口高度与内容 220 ms 缓动过渡，与 1.x 相同。
 - **询问在窗口内完成**：密码、文件名编码、非法文件名、回收站提示、解压上限沿用 1.x 对话框的内容与布局，直接显示在主窗口内，窗口高度随内容调整。
 - **任务栏按钮同步显示进度**（暂停变黄、失败变红），出错时闪烁提醒；Windows 11 下窗口为圆角。
@@ -71,7 +72,7 @@
 以包名建立根目录并完整保留包内层级；仅当包内<b>恰好只有一个与包名同名的子目录</b>时折叠这一级；<code>.tar.gz</code> / <code>.tgz</code> 等按内容确认内层 TAR 后展开；目标已存在时自动递增为 <code>名称 (2)</code>，<b>绝不覆盖</b>。
 </td></tr>
 <tr><td><b>🗑️ 移入回收站与安全校验</b></td><td>
-只回收本次真正读取过的源卷；回收前用<b>卷序列号 + 128 位文件 ID + 长度 + 修改时间</b>核对身份，并对交付内容逐项做长度与 CRC32 复核，通过 Shell <code>IFileOperation</code> 回收并核实回收站落点。网络路径、回收站被禁用或容量未知、部分完成、任一校验不一致时<b>保留源包</b>。
+只回收本次真正读取过的源卷；解压时每个文件都已按 CRC32 校验，交付后再核对目录结构与每个文件的长度；回收前用<b>卷序列号 + 128 位文件 ID + 长度 + 修改时间</b>核对源包没被替换，通过 Shell <code>IFileOperation</code> 移入回收站（随时可还原）并核实回收站落点。网络路径等没有回收站的位置、回收站被禁用或容量不足、部分完成、任一校验不一致时<b>保留源包，绝不直接删除</b>。
 </td></tr>
 <tr><td><b>🎯 57 种格式</b></td><td>
 常用归档、分卷入口、压缩流、发行包与磁盘映像；资源管理器可原生打开的 <code>.iso</code> / <code>.vhd(x)</code> 与 Office 容器不登记。
@@ -102,7 +103,7 @@ scoop install https://raw.githubusercontent.com/sliots/Unbox/rust/bucket/unbox.j
 
 ### 便携包
 
-从 [Releases](https://github.com/sliots/Unbox/releases) 下载 `Unbox-v2.0.14-win-x64.zip`（可用同页的 `SHA256SUMS.txt` 校验），解压到常用目录后执行：
+从 [Releases](https://github.com/sliots/Unbox/releases) 下载 `Unbox-v2.0.15-win-x64.zip`（可用同页的 `SHA256SUMS.txt` 校验），解压到常用目录后执行：
 
 ```powershell
 .\unbox.exe register      # 登记关联并打开“默认应用”设置
@@ -122,7 +123,11 @@ unbox extract D:\Downloads\project.7z --password secret
 `--skip-invalid` 跳过非法文件名（默认批量重命名），`--cp 936` 指定文件名代码页，`--recycle` 校验通过后回收源包，`--here` 直接解压到压缩包所在文件夹（同名不覆盖，自动加 ` (2)`），`--to <文件夹>` 解压到指定文件夹，`--salvage` 在压缩包损坏时仍交付能解出的文件（退出码 2）。窗口模式同样接受 `--here` 与 `--to`。
 
 ```powershell
+unbox test D:\Downloads\project.7z          # 只测试；退出码 0 完好 / 2 损坏或密码错误
 unbox compress --format 7z D:\Work\project   # 压缩为 D:\Work\project.7z
+unbox compress --format 7z --password secret --encrypt-names --volume 700 D:\Work\project
+                                             # 加密（含文件名）并按 700 MB 分卷：project.7z.001 …
+unbox compress --update D:\Work\old.zip D:\Work\new.txt   # 添加到已有压缩包（同名替换）
 unbox settings                       # 查看各项开关
 unbox settings toggle PlaySound      # 切换一项（也可用 on / off）
 unbox passwords                      # 查看密码本（按成功次数排序）
@@ -160,7 +165,7 @@ unbox passwords remove <密码>         # 删除一条；unbox passwords clear �
 cargo build --release -p unbox            # target\release\unbox.exe
 copy assets\7z.dll target\release\        # 7z.dll 需与 unbox.exe 同目录
 .\scripts\package.ps1                     # 生成 dist\Unbox-v<版本>-win-x64.zip 与 SHA256SUMS.txt
-.\scripts\smoke-test.ps1 -PackageDir dist\Unbox-v2.0.14-win-x64
+.\scripts\smoke-test.ps1 -PackageDir dist\Unbox-v2.0.15-win-x64
 ```
 
 在 macOS / Linux 上交叉编译（需要 LLVM 提供 `clang-cl`、`llvm-rc`，首次会自动下载 MSVC CRT 与 Windows SDK）：
@@ -187,7 +192,7 @@ bucket/unbox.json   Scoop 清单（发布时由 CI 自动更新版本与哈希�
 - **发布**（`.github/workflows/release.yml`）：推送与 `Cargo.toml` 版本一致的标签即可：
 
   ```bash
-  git tag v2.0.14 && git push origin v2.0.14
+  git tag v2.0.15 && git push origin v2.0.15
   ```
 
   工作流会构建、测试、创建 GitHub Release（zip + SHA256SUMS.txt），并把新版本号与哈希写回 `rust` 分支的 `bucket/unbox.json`。

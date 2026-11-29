@@ -67,12 +67,17 @@ const ARCHIVE_ITEMS: &[(&str, &str, &str, bool)] = &[
     ("1extract", "解压", "", false),
     ("2here", "解压到当前文件夹", "--here", false),
     ("3preview", "选择要解压的文件…", "--preview", false),
+    ("3test", "测试压缩包", "--test", false),
     ("4zip", "压缩为 ZIP", "--compress zip", true),
     ("5sevenzip", "压缩为 7Z", "--compress 7z", false),
+    ("6pack", "压缩…", "--compress ask", false),
 ];
 
-const ANY_ITEMS: &[(&str, &str, &str, bool)] =
-    &[("4zip", "压缩为 ZIP", "--compress zip", false), ("5sevenzip", "压缩为 7Z", "--compress 7z", false)];
+const ANY_ITEMS: &[(&str, &str, &str, bool)] = &[
+    ("4zip", "压缩为 ZIP", "--compress zip", false),
+    ("5sevenzip", "压缩为 7Z", "--compress 7z", false),
+    ("6pack", "压缩…", "--compress ask", false),
+];
 
 fn write_cascade(key: &RegKey, exe: &Path, menu: &str) -> std::io::Result<()> {
     key.set_value("MUIVerb", &"Unbox")?;
@@ -134,11 +139,11 @@ fn write_settings_menu(classes: &RegKey, exe: &Path, settings: &UserSettings) ->
         let (cmd, _) = item.create_subkey("command")?;
         cmd.set_value("", &format!("\"{}\" settings toggle {}", exe.display(), toggle.key))?;
     }
-    let (clear, _) = classes.create_subkey(format!(r"{SETTINGS_MENU}\shell\9ClearPasswords"))?;
-    clear.set_value("MUIVerb", &"清空密码本")?;
-    clear.set_value("CommandFlags", &ECF_SEPARATORBEFORE)?;
-    let (cmd, _) = clear.create_subkey("command")?;
-    cmd.set_value("", &format!("\"{}\" passwords clear", exe.display()))?;
+    let (book, _) = classes.create_subkey(format!(r"{SETTINGS_MENU}\shell\9Passwords"))?;
+    book.set_value("MUIVerb", &"管理密码本…")?;
+    book.set_value("CommandFlags", &ECF_SEPARATORBEFORE)?;
+    let (cmd, _) = book.create_subkey("command")?;
+    cmd.set_value("", &format!("\"{}\" --passwords", exe.display()))?;
     Ok(())
 }
 
@@ -384,14 +389,20 @@ const HELP: &str = "Unbox — 双击即解压
                            --here 直接解压到当前文件夹，--to 解压到指定文件夹；
                            --preview（或按住 Shift 打开）先列出内容，只解压勾选的文件；
                            同时打开多个压缩包时在同一个窗口里依次解压
-  unbox --compress zip|7z <文件或文件夹>
-                           在窗口中压缩（右键“压缩为 ZIP / 7Z”）；同时选中的多项压成一个包
+  unbox --compress zip|7z|ask <文件或文件夹>
+                           在窗口中压缩（右键“压缩为 ZIP / 7Z”）；同时选中的多项压成一个包；
+                           ask（右键“压缩…”）先选格式、级别、密码、分卷，或添加到已有压缩包
+  unbox --test <压缩包>     在窗口中测试压缩包（右键“测试压缩包”），不写入任何文件
+  unbox --passwords        打开密码本窗口（右键“Unbox 设置 › 管理密码本…”）
   unbox register [--no-settings]
                            为当前用户登记文件关联，并打开“默认应用”设置
   unbox unregister         移除当前用户的 Unbox 文件关联
   unbox status             查看关联状态
-  unbox compress [--format zip|7z] [--output <文件>] <文件或文件夹>...
-                           无窗口压缩，成功时输出压缩包路径（右键菜单“压缩为 ZIP / 7Z”使用窗口）
+  unbox compress [--format zip|7z] [--level 0|1|5|9] [--password <密码>] [--encrypt-names]
+                 [--volume <MB>] [--update <已有压缩包>] [--output <文件>] <文件或文件夹>...
+                           无窗口压缩，成功时输出压缩包路径
+  unbox test <压缩包> [--password <密码>]
+                           无窗口测试，退出码 0 完好 / 2 损坏或密码错误 / 1 无法测试
   unbox extract <压缩包> [--password <密码>] [--skip-invalid] [--cp <代码页>] [--recycle] [--here] [--to <文件夹>]
                            [--salvage] [--only <文字>]
                            无窗口解压，成功时输出目标目录（退出码 0 成功 / 2 部分完成 / 1 失败）

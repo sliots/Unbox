@@ -16,6 +16,7 @@ struct State {
     invalid_action: Option<InvalidCharsAction>,
     encoding: Option<u32>,
     selection: Option<Vec<u32>>,
+    secret: Option<String>,
 }
 
 pub struct Control {
@@ -105,6 +106,10 @@ impl Control {
                 self.state.lock().unwrap().selection = Some(indices);
                 self.changed.notify_all();
             }
+            WorkerCommand::Secret { mut password } => {
+                self.state.lock().unwrap().secret = Some(std::mem::take(&mut password));
+                self.changed.notify_all();
+            }
             WorkerCommand::Start => {}
         }
     }
@@ -132,6 +137,13 @@ impl Control {
                 self.cancel();
             }
         });
+    }
+
+    /// The password sent with `Secret`, waited for up to `timeout`.
+    pub fn take_secret(&self, timeout: Duration) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        let (mut state, _) = self.changed.wait_timeout_while(state, timeout, |s| s.secret.is_none() && !s.canceled).unwrap();
+        state.secret.take()
     }
 
     /// Ask the UI for a password.

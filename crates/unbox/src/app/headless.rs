@@ -1,10 +1,11 @@
 //! `unbox extract <archive>`: the same plan → worker → verify → commit pipeline as the
 //! window, answered without prompts. Used for scripting and by CI as an end-to-end test.
+//! `unbox test` runs the same worker in test mode; `unbox compress` packs files.
 
 use super::*;
 
 const USAGE: &str =
-    "用法: unbox extract <压缩包> [--password <密码>] [--skip-invalid] [--cp <代码页>] [--recycle] [--here] [--to <文件夹>] [--salvage] [--only <文字>]";
+    "用法: unbox extract <压缩包> [--password <密码>] [--skip-invalid] [--cp <代码页>] [--recycle] [--here] [--to <文件夹>] [--salvage] [--only <文字>]\n      unbox test <压缩包> [--password <密码>]";
 
 struct Options {
     archive: Option<PathBuf>,
@@ -18,6 +19,8 @@ struct Options {
     salvage: bool,
     /// Extract only the entries whose path contains this text (case-insensitive).
     only: Option<String>,
+    /// Only check the archive (`unbox test`).
+    test: bool,
 }
 
 fn parse(args: &[std::ffi::OsString]) -> Result<Options, String> {
@@ -31,6 +34,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<Options, String> {
         to: None,
         salvage: false,
         only: None,
+        test: false,
     };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -43,6 +47,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<Options, String> {
             Some("--recycle") => options.recycle = true,
             Some("--here") => options.here = true,
             Some("--salvage") => options.salvage = true,
+            Some("--test") => options.test = true,
             Some("--only") => options.only = Some(iter.next().ok_or(USAGE)?.to_string_lossy().to_lowercase()),
             Some("--to") => options.to = Some(PathBuf::from(iter.next().ok_or(USAGE)?)),
             _ if options.archive.is_none() => options.archive = Some(PathBuf::from(arg)),
@@ -52,7 +57,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<Options, String> {
     Ok(options)
 }
 
-/// Exit codes: 0 delivered, 2 partially delivered, 1 failed.
+/// Exit codes: 0 delivered (or intact), 2 partially delivered (or damaged), 1 failed.
 pub fn extract_cli(args: &[std::ffi::OsString]) -> i32 {
     let options = match parse(args) {
         Ok(options) => options,
@@ -67,20 +72,21 @@ pub fn extract_cli(args: &[std::ffi::OsString]) -> i32 {
     };
     let archive = plan::first_volume(&archive);
     let plan = ExtractionPlan::create(&archive, options.to.as_deref(), options.here);
-    if let Err(e) = std::fs::create_dir_all(&plan.staging) {
+    if let Err(e) = if options.test { Ok(()) } else { std::fs::create_dir_all(&plan.staging) } {
         eprintln!("无法创建暂存目录：{e}");
         return 1;
     }
     let manifest = new_manifest_path(&plan);
-    let (worker, _job, stdout, stderr) =
-        match spawn_worker_process(&plan, &manifest, options.code_page, Attempt::default(), 1, options.only.is_some()) {
-            Ok(spawned) => spawned,
-            Err(e) => {
-                plan.cleanup_staging();
-                eprintln!("无法启动解压工作进程：{e}");
-                return 1;
-            }
-        };
+    let flags: Vec<&str> =
+        [(options.only.is_some(), "--preview"), (options.test, "--test")].into_iter().filter_map(|(on, flag)| on.then_some(flag)).collect();
+    let (worker, _job, stdout, stderr) = match spawn_worker_process(&plan, &manifest, options.code_page, Attempt::default(), 1, &flags) {
+        Ok(spawned) => spawned,
+        Err(e) => {
+            plan.cleanup_staging();
+            eprintln!("无法启动解压工作进程：{e}");
+            return 1;
+        }
+    };
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink());
     });
@@ -193,6 +199,19 @@ pub fn extract_cli(args: &[std::ffi::OsString]) -> i32 {
                     }
                 };
             }
+            WorkerEvent::Tested { files, bytes, damaged, damaged_count, error_reason } => {
+                let _ = worker.wait_exit(Duration::from_secs(5));
+                remove_manifest(&manifest);
+                if error_reason.is_empty() {
+                    println!("OK");
+                    eprintln!("{files} 个文件（{}）全部校验通过。", format_bytes(bytes));
+                    return 0;
+                }
+                let (title, _) = unbox_core::text::describe_test_failure(&error_reason);
+                println!("{title}");
+                eprintln!("{}", unbox_core::text::test_failure_detail(&error_reason, &damaged, damaged_count));
+                return 2;
+            }
             WorkerEvent::Compressed { .. } => {}
             WorkerEvent::Init { .. }
             | WorkerEvent::PasswordProbing { .. }
@@ -205,47 +224,52 @@ pub fn extract_cli(args: &[std::ffi::OsString]) -> i32 {
     fail(&format!("工作进程异常退出（退出代码 {code}）"))
 }
 
-const COMPRESS_USAGE: &str = "用法: unbox compress [--format zip|7z] [--output <文件>] <文件或文件夹>...";
+const COMPRESS_USAGE: &str = "用法: unbox compress [--format zip|7z] [--level 0|1|5|9] [--password <密码>] [--encrypt-names] [--volume <MB>] [--update <已有压缩包>] [--output <文件>] <文件或文件夹>...";
 
 /// `unbox compress …`: pack files and folders without a window; prints the archive path.
 pub fn compress_cli(args: &[std::ffi::OsString]) -> i32 {
-    let mut format = "zip".to_string();
+    let mut options = PackOptions::default();
     let mut output: Option<PathBuf> = None;
     let mut items: Vec<PathBuf> = Vec::new();
     let mut iter = args.iter();
+    let mut valid = true;
     while let Some(arg) = iter.next() {
+        let mut value = || iter.next().map(|v| v.to_string_lossy().into_owned());
         match arg.to_str() {
-            Some("--format") => format = iter.next().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default(),
-            Some("--output") => output = iter.next().map(PathBuf::from),
+            Some("--format") => options.format = value().unwrap_or_default().to_lowercase(),
+            Some("--output") => output = value().map(PathBuf::from),
+            Some("--level") => match value().and_then(|v| v.parse().ok()) {
+                Some(level @ (0 | 1 | 5 | 9)) => options.level = level,
+                _ => valid = false,
+            },
+            Some("--password") => options.password = value().filter(|p| !p.is_empty()),
+            Some("--encrypt-names") => options.encrypt_names = true,
+            Some("--volume") => match value().and_then(|v| v.parse::<u64>().ok()).filter(|mb| *mb > 0) {
+                Some(mb) => options.volume = mb * MIB,
+                None => valid = false,
+            },
+            Some("--update") => options.update = value().map(|v| std::path::absolute(&v).unwrap_or_else(|_| PathBuf::from(v))),
             _ => items.push(std::path::absolute(arg).unwrap_or_else(|_| PathBuf::from(arg))),
         }
     }
-    if items.is_empty() || !items.iter().all(|p| plan::exists(p)) || !matches!(format.as_str(), "zip" | "7z") {
+    if let Some(existing) = &options.update {
+        options.format = if existing.extension().is_some_and(|e| e.eq_ignore_ascii_case("7z")) { "7z" } else { "zip" }.into();
+        valid &= existing.is_file() && options.volume == 0;
+    }
+    valid &= !(options.encrypt_names && (options.format != "7z" || options.password.is_none()));
+    if !valid || items.is_empty() || !items.iter().all(|p| plan::exists(p)) || !matches!(options.format.as_str(), "zip" | "7z") {
         eprintln!("{COMPRESS_USAGE}");
         return 1;
     }
-    let output = output
-        .map(|o| std::path::absolute(&o).unwrap_or(o))
-        .unwrap_or_else(|| items[0].parent().unwrap_or(Path::new(".")).join(compress_name(&items, &format)));
-    let Some(parent) = output.parent() else { return 1 };
-    let token = plan::random_token();
-    let list = std::env::temp_dir().join(format!("unbox_compress_{token}.json"));
-    let temp = parent.join(format!(".unbox_compress_{token}.tmp"));
-    if !serde_json::to_vec(&crate::worker::CompressList { items }).ok().is_some_and(|data| std::fs::write(&list, data).is_ok()) {
-        eprintln!("无法写入临时文件列表。");
-        return 1;
-    }
-    let cleanup = || {
-        let _ = std::fs::remove_file(&list);
-        let _ = std::fs::remove_file(&temp);
+    let output = match (&options.update, output) {
+        (Some(existing), _) => existing.clone(),
+        (None, Some(o)) => std::path::absolute(&o).unwrap_or(o),
+        (None, None) => items[0].parent().unwrap_or(Path::new(".")).join(compress_name(&items, &options.format)),
     };
-    let mut command = vec![std::ffi::OsString::from("--compress"), format.into(), "--output".into(), output.clone().into_os_string()];
-    command.extend(["--list".into(), list.clone().into_os_string(), "--temp".into(), temp.clone().into_os_string()]);
-    let (worker, _job, stdout, stderr) = match spawn_process(&command, 1) {
+    let ((worker, _job, stdout, stderr), list, temp) = match spawn_pack(&items, &options, &output, 1) {
         Ok(spawned) => spawned,
-        Err(e) => {
-            cleanup();
-            eprintln!("无法启动压缩工作进程：{e}");
+        Err(message) => {
+            eprintln!("无法启动压缩工作进程：{message}");
             return 1;
         }
     };
@@ -255,23 +279,25 @@ pub fn compress_cli(args: &[std::ffi::OsString]) -> i32 {
     for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
         match serde_json::from_str::<WorkerEvent>(line.trim()) {
-            Ok(WorkerEvent::Compressed { path, files, bytes }) => {
+            Ok(WorkerEvent::Compressed { path, files, bytes, volumes, updated }) => {
                 let _ = std::fs::remove_file(&list);
                 let _ = worker.wait_exit(Duration::from_secs(10));
+                let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 println!("{path}");
-                eprintln!("已压缩 {files} 个文件（{}）", format_bytes(bytes));
+                eprintln!("{}", compressed_note(&name, files, bytes, size, volumes, updated));
                 return 0;
             }
             Ok(WorkerEvent::Error { message, .. }) => {
                 let _ = worker.wait_exit(Duration::from_secs(10));
-                cleanup();
+                remove_pack_files(&list, &temp);
                 eprintln!("压缩失败：{message}");
                 return 1;
             }
             _ => {}
         }
     }
-    cleanup();
+    remove_pack_files(&list, &temp);
     eprintln!("压缩失败：工作进程异常退出");
     1
 }

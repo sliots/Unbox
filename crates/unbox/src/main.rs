@@ -6,6 +6,8 @@
 //! * `unbox --worker …` — the isolated extraction worker driven over stdin/stdout,
 //!   which hosts 7z.dll so a crash in a decoder can never take the UI down;
 //! * `unbox extract <archive>` — the same pipeline without a window;
+//! * `unbox --test <archive>` / `unbox test <archive>` — check an archive, write nothing;
+//! * `unbox --passwords` — the password book window;
 //! * `unbox --compress zip <item>` / `unbox compress …` — pack files into a new archive;
 //! * `unbox register | unregister | status` — per-user file associations;
 //! * `unbox settings | passwords` — switches (also in the right-click menu) and the
@@ -33,6 +35,12 @@ fn main() {
         "extract" => {
             win::attach_parent_console();
             app::extract_cli(&args[1..])
+        }
+        "test" => {
+            win::attach_parent_console();
+            let mut rest = args[1..].to_vec();
+            rest.push("--test".into());
+            app::extract_cli(&rest)
         }
         "compress" => {
             win::attach_parent_console();

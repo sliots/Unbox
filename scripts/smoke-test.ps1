@@ -266,6 +266,86 @@ foreach ($format in 'zip', '7z') {
     }
 }
 
+Check 'test: an intact archive passes, a truncated one does not' {
+    $r = Invoke-Unbox @('test', $zip)
+    Assert ($r.Code -eq 0 -and $r.Out -eq 'OK') "exit $($r.Code): $($r.Out) $($r.Err)"
+    Assert ($r.Err -match '全部校验通过') "message: $($r.Err)"
+    Assert (-not @(Get-ChildItem -LiteralPath $zipDir -Force -Filter '.unzip_staging_*')) 'test created a staging folder'
+    $dir = Join-Path $work 'test-bad'
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $bytes = [IO.File]::ReadAllBytes($zip)
+    $broken = Join-Path $dir 'broken.zip'
+    [IO.File]::WriteAllBytes($broken, $bytes[0..([int]($bytes.Length * 0.6))])
+    $r = Invoke-Unbox @('test', $broken)
+    Assert ($r.Code -ne 0) "truncated archive passed: $($r.Out) $($r.Err)"
+    Assert (@(Get-ChildItem -LiteralPath $dir -Force).Count -eq 1) 'test left files behind'
+}
+
+foreach ($format in 'zip', '7z') {
+    Check "compress to $format with a password and the store level, test, extract" {
+        $dir = Join-Path $work "pack-pw-$format"
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        Copy-Item -LiteralPath (Join-Path $src '中文目录') -Destination $dir -Recurse
+        # Its own password per format: a password that worked once is remembered.
+        $pw = "pa55 word $format"
+        $cmd = @('compress', '--format', $format, '--level', '0', '--password', $pw)
+        if ($format -eq '7z') { $cmd += '--encrypt-names' }
+        $r = Invoke-Unbox ($cmd + @((Join-Path $dir '中文目录')))
+        Assert ($r.Code -eq 0) "exit $($r.Code): $($r.Err)"
+        $w = Invoke-Unbox @('test', $r.Out, '--password', 'wrong')
+        Assert ($w.Code -ne 0) "wrong password passed: $($w.Out) $($w.Err)"
+        $t = Invoke-Unbox @('test', $r.Out, '--password', $pw)
+        Assert ($t.Code -eq 0) "test exit $($t.Code): $($t.Out) $($t.Err)"
+        $out = Join-Path $work "pack-pw-out-$format"
+        New-Item -ItemType Directory -Path $out | Out-Null
+        $x = Invoke-Unbox @('extract', $r.Out, '--to', $out, '--password', $pw)
+        Assert ($x.Code -eq 0) "extract exit $($x.Code): $($x.Err)"
+        $a = (Get-FileHash (Join-Path $src '中文目录\深层\data.bin')).Hash
+        $found = @(Get-ChildItem -LiteralPath $out -Recurse -Filter 'data.bin')
+        Assert ($found.Count -eq 1) "unexpected layout: $(Get-ChildItem -Recurse -Name $out | Out-String)"
+        Assert ($a -eq (Get-FileHash $found[0].FullName).Hash) 'content mismatch'
+    }
+
+    Check "add to an existing $format archive, replacing a same-named entry" {
+        $dir = Join-Path $work "pack-add-$format"
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        Set-Content -LiteralPath (Join-Path $dir 'note.txt') -Value 'old' -Encoding utf8
+        Copy-Item -LiteralPath (Join-Path $src '中文目录') -Destination $dir -Recurse
+        $r = Invoke-Unbox @('compress', '--format', $format, (Join-Path $dir 'note.txt'))
+        Assert ($r.Code -eq 0) "exit $($r.Code): $($r.Err)"
+        Set-Content -LiteralPath (Join-Path $dir 'note.txt') -Value 'new' -Encoding utf8
+        $u = Invoke-Unbox @('compress', '--update', $r.Out, (Join-Path $dir 'note.txt'), (Join-Path $dir '中文目录'))
+        Assert ($u.Code -eq 0 -and $u.Out -eq $r.Out) "update exit $($u.Code): $($u.Out) $($u.Err)"
+        Assert (-not @(Get-ChildItem -LiteralPath $dir -Force -Filter '.unbox_compress_*')) 'temporary file left behind'
+        $out = Join-Path $work "pack-add-out-$format"
+        New-Item -ItemType Directory -Path $out | Out-Null
+        $x = Invoke-Unbox @('extract', $r.Out, '--to', $out)
+        Assert ($x.Code -eq 0) "extract exit $($x.Code): $($x.Err)"
+        Assert ((Get-Content -LiteralPath (Join-Path $x.Out 'note.txt') -Raw).Trim() -eq 'new') "note.txt not replaced: $(Get-ChildItem -Recurse -Name $out | Out-String)"
+        Assert (Test-Path -LiteralPath (Join-Path $x.Out '中文目录\深层\data.bin')) "added folder missing: $(Get-ChildItem -Recurse -Name $out | Out-String)"
+    }
+}
+
+Check 'compress into 7z volumes, then extract from the first volume' {
+    $dir = Join-Path $work 'pack-vol'
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $blob = [byte[]]::new(3MB); [Random]::new(5).NextBytes($blob)
+    [IO.File]::WriteAllBytes((Join-Path $dir 'big.bin'), $blob)
+    $r = Invoke-Unbox @('compress', '--format', '7z', '--level', '0', '--volume', '1', (Join-Path $dir 'big.bin'))
+    Assert ($r.Code -eq 0) "exit $($r.Code): $($r.Err)"
+    Assert ($r.Out -eq (Join-Path $dir 'big.7z.001')) "first volume was '$($r.Out)'"
+    $parts = @(Get-ChildItem -LiteralPath $dir -Filter 'big.7z.*')
+    Assert ($parts.Count -eq 4) "volumes: $($parts.Name -join ', ')"
+    Assert (-not @(Get-ChildItem -LiteralPath $dir -Force -Filter '.unbox_compress_*')) 'temporary file left behind'
+    $out = Join-Path $work 'pack-vol-out'
+    New-Item -ItemType Directory -Path $out | Out-Null
+    $x = Invoke-Unbox @('extract', $r.Out, '--to', $out)
+    Assert ($x.Code -eq 0) "extract exit $($x.Code): $($x.Err)"
+    $found = @(Get-ChildItem -LiteralPath $out -Recurse -Filter 'big.bin')
+    Assert ($found.Count -eq 1) "unexpected layout: $(Get-ChildItem -Recurse -Name $out | Out-String)"
+    Assert ((Get-FileHash (Join-Path $dir 'big.bin')).Hash -eq (Get-FileHash $found[0].FullName).Hash) 'content mismatch'
+}
+
 # Encrypted archives need the 7-Zip command line (preinstalled on GitHub's Windows images).
 $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
 function New-Encrypted([string]$Archive, [string]$Password, [string[]]$Switches) {
@@ -417,6 +497,10 @@ if (Test-Path -LiteralPath $sevenZip) {
         Assert ($r.Err -match 'b\.bin') "damaged file not named: $($r.Err)"
         Assert (Test-Path -LiteralPath $archive) 'source archive was removed'
         Assert-NoLeftovers $dir
+
+        $t = Invoke-Unbox @('test', $archive)
+        Assert ($t.Code -eq 2) "test exit $($t.Code): $($t.Out) $($t.Err)"
+        Assert ($t.Err -match 'b\.bin') "test did not name the damaged file: $($t.Err)"
     }
 
     Check 'lone document is not unpacked' {
@@ -533,7 +617,9 @@ Check 'register / status / unregister' {
     Invoke-Unbox @('settings', 'toggle', 'PlaySound') | Out-Null
     Assert ((& $label) -eq $before) 'label did not switch back'
     Assert (-not (Test-Path 'HKCU:\Software\Classes\SystemFileAssociations\.7z\shell\Unbox.ExtractHere')) 'legacy verb left behind'
-    foreach ($item in '3preview', '4zip', '5sevenzip') {
+    Assert (Test-Path 'HKCU:\Software\Classes\Unbox.Menu.Settings\shell\9Passwords\command') 'no password book item'
+    Assert (Test-Path 'HKCU:\Software\Classes\Unbox.Menu.Any\shell\6pack\command') 'no compress options item'
+    foreach ($item in '3preview', '3test', '4zip', '5sevenzip', '6pack') {
         Assert (Test-Path "HKCU:\Software\Classes\Unbox.Menu.Archive\shell\$item\command") "archive menu lacks $item"
     }
     $zipVerb = (Get-ItemProperty 'HKCU:\Software\Classes\Unbox.Menu.Any\shell\4zip\command').'(default)'

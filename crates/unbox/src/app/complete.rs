@@ -1,13 +1,12 @@
 //! Delivery: reconcile the staging tree with the manifest, collapse a redundant
 //! same-name root, propagate the Mark of the Web, commit with one directory rename,
-//! verify again, and only then (optionally) recycle the source volumes.
+//! verify the structure again, and only then (optionally) recycle the source volumes.
 
 use super::plan::{exists, unique_target, ExtractionPlan};
 use super::recycle::{recycle_volumes, RecycleResult};
 use crate::win::fs::{attributes, final_path, open_pinned};
 use crate::win::{full_path_name, Handle};
 use std::fs::File;
-use std::io::Read;
 use std::mem::ManuallyDrop;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::FromRawHandle;
@@ -25,7 +24,7 @@ pub struct CompletionRequest {
     pub manifest: Manifest,
     pub recycle: bool,
     pub volumes: Vec<VolumeIdentity>,
-    /// Status lines for the long steps ("正在复核 45%").
+    /// Status lines for the slow steps ("正在移入回收站…").
     pub status: Option<Box<dyn Fn(String) + Send + Sync>>,
 }
 
@@ -62,19 +61,6 @@ fn resolve_delivery_root(staging: &str, relative: &str) -> Option<String> {
 
 fn file_from_handle(handle: &Handle) -> ManuallyDrop<File> {
     ManuallyDrop::new(unsafe { File::from_raw_handle(handle.raw() as _) })
-}
-
-fn crc_of(handle: &Handle) -> Result<u32, String> {
-    let mut file = file_from_handle(handle);
-    let mut hasher = crc32fast::Hasher::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => return Ok(hasher.finalize()),
-            Ok(n) => hasher.update(&buffer[..n]),
-            Err(e) => return Err(e.to_string()),
-        }
-    }
 }
 
 /// Walk a tree from a root whose final path was already checked. Every entry is
@@ -151,17 +137,15 @@ fn open_root(root: &str, allow_write: bool) -> Result<(Handle, String), String> 
     }
 }
 
-/// Threads that read files back for the digest check and write zone streams.
+/// Threads that write zone streams.
 fn io_threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4)
 }
 
-pub fn verify(root: &str, manifest: &Manifest, mode: VerifyMode) -> VerifyReport {
-    verify_with_progress(root, manifest, mode, &|_, _| {})
-}
-
-/// `progress(done, total)` reports digested bytes in digest mode.
-pub fn verify_with_progress(root: &str, manifest: &Manifest, mode: VerifyMode, progress: &(dyn Fn(u64, u64) + Sync)) -> VerifyReport {
+/// Compare the delivered tree with the manifest: every entry present with the right
+/// kind and size, nothing extra, no junction anywhere. Contents are not read back; the
+/// sizes and CRCs were checked while writing.
+pub fn verify(root: &str, manifest: &Manifest) -> VerifyReport {
     if !std::path::Path::new(root).is_dir() {
         return VerifyReport { problems: vec!["交付根目录不存在".into()], ..Default::default() };
     }
@@ -176,59 +160,19 @@ pub fn verify_with_progress(root: &str, manifest: &Manifest, mode: VerifyMode, p
             return tree.finish();
         }
     };
-    let tree = std::sync::Mutex::new(tree);
-    if mode != VerifyMode::StructureAndDigest {
-        walk_verified_tree(
-            handle,
-            &physical,
-            true,
-            &mut |rel| tree.lock().unwrap().directory(rel),
-            &mut |_, rel, h| {
-                let length = file_from_handle(h).metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-                tree.lock().unwrap().file(rel, length, mode, || crc_of(h));
-            },
-            &mut |message| tree.lock().unwrap().problem(message),
-        );
-        return tree.into_inner().unwrap().finish();
-    }
-
-    // Digest: the walk pins each file (refusing writers) and hands a duplicate of its
-    // handle to reader threads, so several files are read back at once.
-    let total: u64 = manifest.items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum();
-    let done = std::sync::atomic::AtomicU64::new(0);
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<(String, u64, Handle)>(64);
-    let receiver = std::sync::Mutex::new(receiver);
-    std::thread::scope(|scope| {
-        for _ in 0..io_threads() {
-            scope.spawn(|| loop {
-                let job = receiver.lock().unwrap().recv();
-                let Ok((rel, length, file)) = job else { break };
-                let crc = crc_of(&file);
-                drop(file);
-                let now = done.fetch_add(length, std::sync::atomic::Ordering::AcqRel) + length;
-                progress(now, total);
-                tree.lock().unwrap().file(&rel, length, mode, || crc);
-            });
-        }
-        walk_verified_tree(
-            handle,
-            &physical,
-            false,
-            &mut |rel| tree.lock().unwrap().directory(rel),
-            &mut |_, rel, h| {
-                let length = file_from_handle(h).metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-                match crate::win::duplicate_handle(h) {
-                    Some(copy) => {
-                        let _ = sender.send((rel.to_string(), length, copy));
-                    }
-                    None => tree.lock().unwrap().file(rel, length, mode, || crc_of(h)),
-                }
-            },
-            &mut |message| tree.lock().unwrap().problem(message),
-        );
-        drop(sender);
-    });
-    tree.into_inner().unwrap().finish()
+    let tree = std::cell::RefCell::new(tree);
+    walk_verified_tree(
+        handle,
+        &physical,
+        true,
+        &mut |rel| tree.borrow_mut().directory(rel),
+        &mut |_, rel, h| {
+            let length = file_from_handle(h).metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+            tree.borrow_mut().file(rel, length, VerifyMode::Structure, || Ok(0));
+        },
+        &mut |message| tree.borrow_mut().problem(message),
+    );
+    tree.into_inner().finish()
 }
 
 /// Copy the source's `Zone.Identifier` stream onto every delivered file while the
@@ -332,7 +276,7 @@ pub fn complete(mut request: CompletionRequest) -> CompletionResult {
         return result;
     };
 
-    let pre = verify(&delivery_root, &request.manifest, VerifyMode::Structure);
+    let pre = verify(&delivery_root, &request.manifest);
     if !pre.ok() {
         result.failure = format!("交付内容与清单不一致：{}", pre.describe());
         result.kept_staging = plan.staging.clone();
@@ -371,7 +315,7 @@ pub fn complete(mut request: CompletionRequest) -> CompletionResult {
         Some(p) => request.manifest.rebase(p),
         None => request.manifest.clone(),
     };
-    let post = verify(&plan.final_dir, &final_manifest, VerifyMode::Structure);
+    let post = verify(&plan.final_dir, &final_manifest);
     result.final_dir = plan.final_dir.clone();
     if !post.ok() {
         result.failure = format!("提交后复核失败：{}", post.describe());
@@ -392,23 +336,13 @@ pub fn complete(mut request: CompletionRequest) -> CompletionResult {
             volumes.push(crate::win::capture_identity(&format!("{}\\{}", plan.final_dir, item.path)));
         }
     }
+    // The archive goes to the Recycle Bin, so it can always be restored; a volume without
+    // a Recycle Bin (a network share) keeps the archive instead of deleting it.
     if request.recycle && !volumes.is_empty() {
-        let status = request.status.as_ref();
-        let last = std::sync::Mutex::new(std::time::Instant::now());
-        let progress = |done: u64, total: u64| {
-            let mut last = last.lock().unwrap();
-            if let (Some(status), true) = (status, last.elapsed().as_millis() >= 100) {
-                *last = std::time::Instant::now();
-                let percent = if total == 0 { 100 } else { (done as u128 * 100 / total as u128) as u64 };
-                status(format!("回收前复核 {percent}%"));
-            }
-        };
-        let digest = verify_with_progress(&plan.final_dir, &final_manifest, VerifyMode::StructureAndDigest, &progress);
-        result.recycle = Some(if digest.ok() {
-            recycle_volumes(&volumes)
-        } else {
-            RecycleResult::failed(format!("回收前摘要复核未通过，源包已保留：{}", digest.describe()))
-        });
+        if let Some(status) = request.status.as_ref() {
+            status("正在移入回收站…".into());
+        }
+        result.recycle = Some(recycle_volumes(&volumes));
     }
 
     // "Extract here": the verified folder is spread into the destination. An archive

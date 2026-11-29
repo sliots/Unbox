@@ -70,9 +70,38 @@ pub fn describe_failure(reason: &str, exit_code: i32, status: &str) -> String {
     }
 }
 
+/// Title and explanation for a failed test run ("测试压缩包").
+pub fn describe_test_failure(reason: &str) -> (&'static str, &'static str) {
+    match reason {
+        "wrong_password" => ("密码错误", "密码不对"),
+        "password_or_data_error" => ("测试未通过", "密码不对，或者数据已损坏"),
+        "unsupported_method" => ("无法测试", "包含 7-Zip 不支持的压缩算法"),
+        _ => ("压缩包已损坏", "数据已损坏或压缩包不完整"),
+    }
+}
+
+/// One line for a failed test: the explanation and the first broken entries.
+pub fn test_failure_detail(reason: &str, damaged: &[String], damaged_count: u32) -> String {
+    let mut detail = describe_test_failure(reason).1.to_string();
+    if damaged_count > 0 {
+        let more = if damaged_count as usize > damaged.len() { " 等" } else { "" };
+        detail.push_str(&format!("。{damaged_count} 个文件有误：{}{more}", damaged.join("、")));
+    }
+    detail.push('。');
+    detail
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_failures() {
+        assert_eq!(describe_test_failure("wrong_password").0, "密码错误");
+        let names = vec!["a.bin".to_string(), "b.bin".to_string()];
+        assert_eq!(test_failure_detail("data_error", &names, 3), "数据已损坏或压缩包不完整。3 个文件有误：a.bin、b.bin 等。");
+        assert_eq!(test_failure_detail("data_error", &[], 0), "数据已损坏或压缩包不完整。");
+    }
 
     #[test]
     fn formats() {

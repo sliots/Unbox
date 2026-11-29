@@ -52,6 +52,8 @@ struct Args {
     managed: bool,
     /// List the entries and extract only the ones the user picks.
     preview: bool,
+    /// Only check the archive: decode everything, write nothing.
+    test: bool,
 }
 
 fn error(message: impl Into<String>, reason: Option<&str>) {
@@ -70,6 +72,7 @@ fn parse_args(args: &[OsString]) -> Result<Args, ()> {
             "--cp" => out.code_page = iter.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--managed" => out.managed = true,
             "--preview" => out.preview = true,
+            "--test" => out.test = true,
             "--max-output-bytes" | "--max-inner-output-bytes" => {
                 let value = iter.next().and_then(|v| parse_budget(&v)).ok_or(())?;
                 if arg == "--max-output-bytes" {
@@ -811,7 +814,7 @@ pub fn run(raw_args: &[OsString]) -> i32 {
         error("Invalid output budget", None);
         return 1;
     };
-    if args.archive.is_empty() || args.staging.is_empty() {
+    if args.archive.is_empty() || (args.staging.is_empty() && !args.test) {
         error("Missing required arguments", None);
         return 1;
     }
@@ -821,15 +824,21 @@ pub fn run(raw_args: &[OsString]) -> i32 {
     control().listen(args.managed);
     let _com = ComApartment::init();
 
-    let Some(staging_root) = resolve_canonical_directory(&args.staging) else {
-        error("Cannot verify staging directory", None);
-        return 7;
-    };
+    // A test writes nothing, so it needs no staging directory.
     let mut pinned_staging = PinnedDirectories::default();
-    if ensure_directory(&staging_root, &staging_root, &mut pinned_staging).is_err() {
-        error("Cannot verify staging directory", None);
-        return 7;
-    }
+    let staging_root = if args.test {
+        String::new()
+    } else {
+        let Some(staging_root) = resolve_canonical_directory(&args.staging) else {
+            error("Cannot verify staging directory", None);
+            return 7;
+        };
+        if ensure_directory(&staging_root, &staging_root, &mut pinned_staging).is_err() {
+            error("Cannot verify staging directory", None);
+            return 7;
+        }
+        staging_root
+    };
 
     let dll = if args.dll.is_empty() {
         std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("7z.dll"))).unwrap_or_default().to_string_lossy().into_owned()
@@ -958,6 +967,12 @@ pub fn run(raw_args: &[OsString]) -> i32 {
                 return 5;
             }
         }
+    }
+
+    if args.test {
+        let (hr, outcome) = TestCallback::run(&archive, plan.target_paths.clone(), Some(password.clone()));
+        close(&archive);
+        return report_test(hr, outcome, &password);
     }
 
     // Stored LZ4 frames have a provable size, which makes the budget exact.
@@ -1389,6 +1404,43 @@ pub fn run(raw_args: &[OsString]) -> i32 {
 
 /// Count the password that opened an archive in the password book (adding it when the
 /// user typed it; name guesses stay out).
+/// Send the verdict of a `--test` run. Exit codes: 0 intact, 2 damaged, 0 canceled.
+fn report_test(hr: windows::core::HRESULT, outcome: TestOutcome, password: &ArchivePassword) -> i32 {
+    if control().canceled() {
+        control().send(&WorkerEvent::Canceled);
+        return 0;
+    }
+    let pw = password.requested();
+    let reason = if outcome.wrong_password {
+        "wrong_password"
+    } else if outcome.damaged_count > 0 && outcome.unsupported {
+        "unsupported_method"
+    } else if outcome.damaged_count > 0 || hr != S_OK {
+        if pw {
+            "password_or_data_error"
+        } else {
+            "data_error"
+        }
+    } else {
+        ""
+    };
+    if reason.is_empty() {
+        remember_password(password);
+    }
+    control().send(&WorkerEvent::Tested {
+        files: outcome.files,
+        bytes: outcome.bytes,
+        damaged: outcome.damaged,
+        damaged_count: outcome.damaged_count,
+        error_reason: reason.to_string(),
+    });
+    if reason.is_empty() {
+        0
+    } else {
+        2
+    }
+}
+
 fn remember_password(password: &ArchivePassword) {
     if let Some(text) = password.current_text() {
         crate::passwords::record(&text, password.current_from_user());

@@ -66,6 +66,25 @@ pub enum WorkerEvent {
         path: String,
         files: u32,
         bytes: u64,
+        /// Split into this many volumes (`path` is the first); 0 when not split.
+        #[serde(default)]
+        volumes: u32,
+        /// Files were added to an existing archive.
+        #[serde(default)]
+        updated: bool,
+    },
+    /// A test run (`--test`) decoded `files` files (`bytes` bytes) without writing them;
+    /// `damaged` names the first broken ones out of `damaged_count`.
+    Tested {
+        files: u32,
+        bytes: u64,
+        #[serde(default)]
+        damaged: Vec<String>,
+        #[serde(default)]
+        damaged_count: u32,
+        /// Why the test failed as a whole (`wrong_password`, `data_error` …), else empty.
+        #[serde(default)]
+        error_reason: String,
     },
     PausedAck,
     ResumedAck,
@@ -104,6 +123,10 @@ pub enum WorkerCommand {
     /// The entries (indices from `Listing`) to extract.
     Selection {
         indices: Vec<u32>,
+    },
+    /// The password a compression task encrypts with (kept off the command line).
+    Secret {
+        password: String,
     },
 }
 
