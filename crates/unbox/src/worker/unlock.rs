@@ -2,6 +2,7 @@
 //! extraction, and the password book.
 
 use super::*;
+use unbox_core::password::{is_stored_method, STORED_GUESS_LIMIT};
 
 /// Guesses for an inner archive: the outer password first, it is the likeliest.
 pub(super) fn password_guesses(outer: &ArchivePassword, guesses: &[String]) -> Vec<String> {
@@ -87,7 +88,8 @@ pub(super) fn verify_password(archive: &IInArchive, count: u32, password: &Archi
         let _ = archive.GetArchiveProperty(prop::SOLID, &mut solid);
     }
     let solid = solid.as_bool();
-    let mut candidates: Vec<(u64, u32)> = Vec::new();
+    // (sort key, index, size, stored): stored items are decoded whole, see `probe_password`.
+    let mut candidates: Vec<(u64, u32, Option<u64>, bool)> = Vec::new();
     for index in 0..count {
         if !item_property(archive, index, prop::ENCRYPTED).as_bool() || item_property(archive, index, prop::IS_DIR).as_bool() {
             continue;
@@ -96,7 +98,8 @@ pub(super) fn verify_password(archive: &IInArchive, count: u32, password: &Archi
         if size == Some(0) {
             continue;
         }
-        candidates.push((if solid { index as u64 } else { size.unwrap_or(u64::MAX) }, index));
+        let stored = item_property(archive, index, prop::METHOD).as_string().is_some_and(|m| is_stored_method(&m));
+        candidates.push((if solid { index as u64 } else { size.unwrap_or(u64::MAX) }, index, size, stored));
     }
     candidates.sort_unstable();
     if solid {
@@ -109,6 +112,13 @@ pub(super) fn verify_password(archive: &IInArchive, count: u32, password: &Archi
         password.drop_guesses();
         return Verified::Yes;
     }
+    // Guesses are checked on the cheapest item only. A stored item proves a key only once
+    // it is decoded to the end, so when that is large the guesses are not worth the time:
+    // the user is asked instead of a wrong guess being taken for the password.
+    let (_, _, first_size, first_stored) = candidates[0];
+    if first_stored && first_size.is_none_or(|s| s > STORED_GUESS_LIMIT) {
+        password.drop_guesses();
+    }
     loop {
         let Some(candidate) = password.get() else {
             return if password.skipped() { Verified::Skipped } else { Verified::Canceled };
@@ -116,8 +126,8 @@ pub(super) fn verify_password(archive: &IInArchive, count: u32, password: &Archi
         let tries = if password.current_from_user() { candidates.len() } else { 1 };
         let mut definite = false;
         let mut correct = false;
-        for &(_, index) in candidates.iter().take(tries) {
-            match probe_password(archive, index, candidate.clone()) {
+        for &(_, index, _, stored) in candidates.iter().take(tries) {
+            match probe_password(archive, index, candidate.clone(), stored) {
                 Probe::Correct | Probe::Unknown => {
                     correct = true;
                     break;

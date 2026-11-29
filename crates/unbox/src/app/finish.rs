@@ -156,6 +156,7 @@ impl Controller {
             plan: self.plan.clone().expect("plan"),
             manifest_path: self.manifest_path.clone(),
             recycle: self.ui().get_recycle_checked(),
+            recycle_veto: Some(self.recycle_veto.clone()),
             status: None,
         };
         let generation = self.generation;
@@ -253,6 +254,12 @@ impl Controller {
             }
         }
         if self.close_requested {
+            if self.salvage.take().is_some() {
+                // Closed before the user could choose: the decoded part is not kept.
+                if let Some(plan) = &self.plan {
+                    plan.cleanup_staging();
+                }
+            }
             self.task_done();
         }
     }

@@ -453,7 +453,10 @@ fn passwords_cli(args: &[OsString]) -> i32 {
     let words: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => {
-            let mut book = crate::passwords::load();
+            let Some(mut book) = crate::passwords::load() else {
+                eprintln!("无法读取密码本（文件可能已损坏，或不属于当前 Windows 用户）。");
+                return 1;
+            };
             book.sort();
             if book.entries.is_empty() {
                 println!("密码本是空的。");
@@ -473,13 +476,23 @@ fn passwords_cli(args: &[OsString]) -> i32 {
             }
         }
         ["remove", password] => {
-            let mut book = crate::passwords::load();
-            if book.remove(password) && crate::passwords::save(&book) {
-                println!("已删除。");
-                0
-            } else {
-                eprintln!("密码本里没有这一条。");
-                1
+            let mut removed = false;
+            match crate::passwords::update(|book| {
+                removed = book.remove(password);
+                removed
+            }) {
+                Some(_) if removed => {
+                    println!("已删除。");
+                    0
+                }
+                Some(_) => {
+                    eprintln!("密码本里没有这一条。");
+                    1
+                }
+                None => {
+                    eprintln!("无法读取或保存密码本。");
+                    1
+                }
             }
         }
         _ => {

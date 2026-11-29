@@ -193,8 +193,11 @@ pub fn run(raw_args: &[OsString]) -> i32 {
 
     let settings = unbox_core::settings::UserSettings::load(&crate::app::settings_path());
     let name_guesses = unbox_core::password::guesses(Path::new(&args.archive));
-    let remembered =
-        if settings.remember_passwords { crate::passwords::load().ranked(unbox_core::passbook::GUESS_LIMIT) } else { Vec::new() };
+    let remembered = if settings.remember_passwords {
+        crate::passwords::load().unwrap_or_default().ranked(unbox_core::passbook::GUESS_LIMIT)
+    } else {
+        Vec::new()
+    };
     let guesses = unbox_core::passbook::merge_guesses(&name_guesses, &remembered);
     let password = Arc::new(ArchivePassword::with_guesses(guesses.clone()));
 
@@ -313,7 +316,7 @@ pub fn run(raw_args: &[OsString]) -> i32 {
     if args.test {
         let (hr, outcome) = TestCallback::run(&archive, plan.target_paths.clone(), Some(password.clone()));
         close(&archive);
-        return report_test(hr, outcome, &password);
+        return report_test(hr, outcome, &password, settings.remember_passwords);
     }
 
     // Stored LZ4 frames have a provable size, which makes the budget exact.
@@ -744,7 +747,7 @@ pub fn run(raw_args: &[OsString]) -> i32 {
 }
 
 /// Send the verdict of a `--test` run. Exit codes: 0 intact, 2 damaged, 0 canceled.
-fn report_test(hr: windows::core::HRESULT, outcome: TestOutcome, password: &ArchivePassword) -> i32 {
+fn report_test(hr: windows::core::HRESULT, outcome: TestOutcome, password: &ArchivePassword, remember: bool) -> i32 {
     if control().canceled() {
         control().send(&WorkerEvent::Canceled);
         return 0;
@@ -763,7 +766,7 @@ fn report_test(hr: windows::core::HRESULT, outcome: TestOutcome, password: &Arch
     } else {
         ""
     };
-    if reason.is_empty() {
+    if reason.is_empty() && remember {
         remember_password(password);
     }
     control().send(&WorkerEvent::Tested {

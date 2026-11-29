@@ -33,9 +33,31 @@ pub fn guesses(archive: &Path) -> Vec<String> {
     out
 }
 
+/// Largest stored item a guess is decoded in full to verify it; beyond that guesses are
+/// not tried and the user is asked (a stored item cannot be checked any cheaper).
+pub const STORED_GUESS_LIMIT: u64 = 64 << 20;
+
+/// Whether 7-Zip's method text for an item (`"Copy 7zAES:19"`, `"ZipCrypto Store"`,
+/// `"m0:22:AES"`, `"v5:128K:m0"`) names a stored item: data that is only encrypted, not
+/// compressed. A wrong key then decodes to plausible garbage that only the final CRC
+/// catches, so a partial decode proves nothing.
+pub fn is_stored_method(method: &str) -> bool {
+    method.split([' ', ':', ',', '+']).any(|t| t.eq_ignore_ascii_case("copy") || t.eq_ignore_ascii_case("store") || t == "m0")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_methods() {
+        for stored in ["Copy 7zAES:19", "7zAES:19 Copy", "ZipCrypto Store", "AES-256 Store", "m0:22:AES", "v5:128K:m0"] {
+            assert!(is_stored_method(stored), "{stored}");
+        }
+        for packed in ["LZMA2:24 7zAES:19", "ZipCrypto Deflate", "AES-256 Deflate64", "m3:22:AES", "v5:4M:m5", "", "BCJ LZMA:24"] {
+            assert!(!is_stored_method(packed), "{packed}");
+        }
+    }
 
     #[test]
     fn names_then_words() {

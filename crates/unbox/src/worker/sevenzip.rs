@@ -242,6 +242,7 @@ pub mod prop {
     pub const ATIME: u32 = 11;
     pub const MTIME: u32 = 12;
     pub const IS_ANTI: u32 = 21;
+    pub const METHOD: u32 = 22;
     pub const SOLID: u32 = 13;
     pub const ENCRYPTED: u32 = 15;
     pub const SYM_LINK: u32 = 54;

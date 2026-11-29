@@ -178,6 +178,18 @@ impl Controller {
         self.hide_prompt();
     }
 
+    /// The title bar's close button while a prompt is shown. In the password book window it
+    /// closes the window; it must never act as the dismiss button there ("清空全部").
+    pub(super) fn prompt_title_closed(&mut self) {
+        if matches!(self.prompt, PromptCtx::Passwords) {
+            self.prompt = PromptCtx::None;
+            self.hide_prompt();
+            self.request_close();
+        } else {
+            self.prompt_dismissed();
+        }
+    }
+
     pub(super) fn prompt_dismissed(&mut self) {
         match std::mem::replace(&mut self.prompt, PromptCtx::None) {
             PromptCtx::RecycleNotice => {

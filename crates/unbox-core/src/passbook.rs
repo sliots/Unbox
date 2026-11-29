@@ -56,8 +56,31 @@ impl PasswordBook {
             None => return false,
         }
         self.sort();
-        self.entries.truncate(CAPACITY);
+        self.trim(password);
         true
+    }
+
+    /// Add a password the user entered in the book window (no uses yet). Returns `false`
+    /// when it is empty or already in the book.
+    pub fn add(&mut self, password: &str, now: u64) -> bool {
+        if password.is_empty() || self.contains(password) {
+            return false;
+        }
+        self.entries.push(Entry { password: password.to_string(), uses: 0, last_used: now });
+        self.sort();
+        self.trim(password);
+        true
+    }
+
+    /// Keep the book within `CAPACITY` by dropping the least used entries, never `keep`
+    /// (the password just added or used, which a full book would otherwise drop at once).
+    fn trim(&mut self, keep: &str) {
+        while self.entries.len() > CAPACITY {
+            match self.entries.iter().rposition(|e| e.password != keep) {
+                Some(last) => self.entries.remove(last),
+                None => break,
+            };
+        }
     }
 
     pub fn remove(&mut self, password: &str) -> bool {
@@ -105,6 +128,25 @@ mod tests {
             book.record(&format!("p{i}"), i as u64, true);
         }
         assert_eq!(book.entries.len(), CAPACITY);
+    }
+
+    #[test]
+    fn full_book_keeps_the_new_password() {
+        let mut book = PasswordBook::default();
+        for i in 0..CAPACITY {
+            book.record(&format!("p{i}"), i as u64, true);
+            book.record(&format!("p{i}"), i as u64, false);
+        }
+        assert!(book.record("typed", 999, true));
+        assert_eq!(book.entries.len(), CAPACITY);
+        assert!(book.contains("typed"));
+        assert!(!book.contains("p0"), "the least used, oldest entry makes room");
+
+        assert!(book.add("manual", 1000));
+        assert_eq!(book.entries.len(), CAPACITY);
+        assert!(book.contains("manual"));
+        assert!(!book.add("manual", 1001), "already in the book");
+        assert!(!book.add("", 1001));
     }
 
     #[test]

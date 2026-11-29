@@ -2,9 +2,10 @@
 
 use super::*;
 
-/// Output read before a candidate counts as verified when the item is larger: every
-/// supported cipher fails a wrong key long before that (AES / ZipCrypto check values,
-/// LZMA / Deflate stream errors), and small items are fully CRC-checked.
+/// Output read before a candidate counts as verified when the item is larger: a wrong key
+/// feeds garbage to the decompressor (LZMA / Deflate / PPMd), which fails long before
+/// that, and small items are fully CRC-checked. Stored items have no decompressor to
+/// trip, so they are decoded to the end (see `unbox_core::password::is_stored_method`).
 pub(super) const PROBE_LIMIT: u64 = 4 << 20;
 
 #[derive(Default)]
@@ -14,6 +15,8 @@ pub(super) struct ProbeState {
     pub(super) written: u64,
     pub(super) capped: bool,
     pub(super) result: Option<i32>,
+    /// Output after which the candidate counts as verified (`u64::MAX`: never).
+    pub(super) limit: u64,
 }
 
 #[implement(ISequentialOutStream)]
@@ -31,7 +34,7 @@ impl ISequentialOutStream_Impl for ProbeSink_Impl {
         }
         let mut state = self.state.lock().unwrap();
         state.written += size as u64;
-        if state.written >= PROBE_LIMIT {
+        if state.written >= state.limit {
             state.capped = true;
             return E_ABORT;
         }
@@ -123,9 +126,11 @@ pub enum Probe {
     Unknown,
 }
 
-/// Decode item `index` with `password` without writing anything to disk.
-pub fn probe_password(archive: &IInArchive, index: u32, password: Vec<u16>) -> Probe {
-    let state = Arc::new(Mutex::new(ProbeState::default()));
+/// Decode item `index` with `password` without writing anything to disk. With `full`
+/// the whole item is decoded and its CRC checked; otherwise `PROBE_LIMIT` bytes suffice.
+pub fn probe_password(archive: &IInArchive, index: u32, password: Vec<u16>, full: bool) -> Probe {
+    let limit = if full { u64::MAX } else { PROBE_LIMIT };
+    let state = Arc::new(Mutex::new(ProbeState { limit, ..ProbeState::default() }));
     let callback: IArchiveExtractCallback = ProbeCallback { index, password, state: state.clone() }.into();
     let hr = unsafe { archive.Extract(&index, 1, 0, callback.as_raw()) };
     drop(callback);

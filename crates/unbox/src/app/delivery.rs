@@ -85,12 +85,15 @@ pub(super) struct FinalizeRequest {
     pub(super) plan: ExtractionPlan,
     pub(super) manifest_path: String,
     pub(super) recycle: bool,
+    /// Set when the user cancels while the result is being verified and committed: the
+    /// result is still delivered, but the source is no longer recycled.
+    pub(super) recycle_veto: Option<Arc<AtomicBool>>,
     pub(super) status: Option<Box<dyn Fn(String) + Send + Sync>>,
 }
 
 /// Wait for the worker's exit code, check the finish report against it, then deliver.
 pub(super) fn finalize(request: FinalizeRequest) -> FinalOutcome {
-    let FinalizeRequest { worker, report, budget_detail, plan, manifest_path, recycle, status } = request;
+    let FinalizeRequest { worker, report, budget_detail, plan, manifest_path, recycle, recycle_veto, status } = request;
     let exit = worker.wait_exit(Duration::from_secs(15));
     if exit.is_none() {
         worker.send(&WorkerCommand::Cancel);
@@ -160,13 +163,13 @@ pub(super) fn finalize(request: FinalizeRequest) -> FinalOutcome {
         }
     };
     // Only some entries were picked: the rest still lives only in the archive.
-    deliver(plan, &report, manifest, recycle && !partial && !report.selected_only, partial, status)
+    deliver(plan, &report, manifest, recycle && !partial && !report.selected_only, recycle_veto, partial, status)
 }
 
 /// Keep what a damaged archive yielded: delivered like a partial result, never recycled.
 pub(super) fn deliver_salvage(plan: ExtractionPlan, salvage: Salvage, status: Option<Box<dyn Fn(String) + Send + Sync>>) -> FinalOutcome {
     let Salvage { report, manifest } = salvage;
-    let outcome = deliver(plan, &report, manifest, false, true, status);
+    let outcome = deliver(plan, &report, manifest, false, None, true, status);
     match outcome {
         FinalOutcome::Delivered { final_dir, notes, recycle, spread, .. } => {
             let mut notes = format!("压缩包已损坏，已保留能解出的部分：{notes}");
@@ -190,6 +193,7 @@ pub(super) fn deliver(
     report: &FinishedReport,
     manifest: Manifest,
     recycle: bool,
+    recycle_veto: Option<Arc<AtomicBool>>,
     partial: bool,
     status: Option<Box<dyn Fn(String) + Send + Sync>>,
 ) -> FinalOutcome {
@@ -198,6 +202,7 @@ pub(super) fn deliver(
         delivery_root: report.delivery_root.clone(),
         manifest,
         recycle,
+        recycle_veto,
         volumes: ordered_volumes(&report.volume_identities, &report.opened_volumes),
         status,
     });

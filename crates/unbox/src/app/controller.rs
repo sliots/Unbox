@@ -418,6 +418,7 @@ impl Controller {
         self.error_shown = false;
         self.closing = false;
         self.close_requested = false;
+        self.recycle_veto = Arc::default();
         self.total_bytes = 0;
         self.completed_bytes = 0;
         self.total_items = 1;
@@ -495,6 +496,7 @@ impl Controller {
         }
         if self.finished_handled && !self.completed {
             self.close_requested = true;
+            self.recycle_veto.store(true, std::sync::atomic::Ordering::SeqCst);
             return;
         }
         if !self.completed {

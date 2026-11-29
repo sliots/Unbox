@@ -482,6 +482,7 @@ export component AppWindow inherits Window {
     callback queue-first(int);
     callback prompt-accepted();
     callback prompt-dismissed();
+    callback prompt-title-closed();
 
     title: root.prompt-open ? root.prompt-title : root.title-text;
     icon: @image-url("../../../appicon/package-box.png");
@@ -591,7 +592,7 @@ export component AppWindow inherits Window {
                     is-close: true;
                     clicked => {
                         if root.prompt-open {
-                            root.prompt-dismissed();
+                            root.prompt-title-closed();
                         } else {
                             root.quit-clicked();
                         }

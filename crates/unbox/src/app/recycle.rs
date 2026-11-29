@@ -421,7 +421,9 @@ pub fn recycle_volumes(volumes: &[VolumeIdentity]) -> RecycleResult {
     }
 
     let mut pending: HashMap<String, i64> = HashMap::new();
-    let mut preflight = items.iter().any(|i| i.bin_unavailable).then_some("本次源卷包含无法确认可回收的卷，已保留其余源文件");
+    // Volumes go together: when any one is kept (replaced, missing, no recycle bin), the
+    // rest are kept too rather than leaving an incomplete set behind.
+    let mut preflight = (!items.is_empty()).then_some("有源卷未通过校验或无法回收，为保持分卷完整，已全部保留");
     if preflight.is_none() {
         for (expected, _, bin) in &verified {
             let current = pending.get(&bin.id).copied().unwrap_or(0);

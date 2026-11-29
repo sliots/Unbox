@@ -31,13 +31,18 @@ fn used_label(entry: &Entry, now: u64) -> String {
 
 impl Controller {
     pub(super) fn open_password_book(&mut self) {
-        let mut book = crate::passwords::load();
+        let loaded = crate::passwords::load();
+        let unreadable = loaded.is_none();
+        let mut book = loaded.unwrap_or_default();
         book.sort();
         self.book = Some(BookView { book, shown: false, clear_armed: false });
         self.prompt = PromptCtx::Passwords;
         self.show_prompt(PromptKind::Passwords, "密码本", "关闭");
         self.ui().set_prompt_dismiss("清空全部".into());
         self.refresh_book();
+        if unreadable {
+            self.ui().set_prompt_error("无法读取密码本（文件可能已损坏，或不属于当前 Windows 用户）。可以「清空全部」后重新开始。".into());
+        }
     }
 
     fn refresh_book(&self) {
@@ -64,37 +69,47 @@ impl Controller {
         ui.set_prompt_detail(detail.into());
     }
 
-    fn save_book(&mut self) {
-        let saved = self.book.as_ref().is_some_and(|v| crate::passwords::save(&v.book));
-        self.ui().set_prompt_error(if saved { SharedString::default() } else { "无法保存密码本。".into() });
+    /// Apply `change` to the book on disk (not to the shown copy, which may be stale: a
+    /// worker can have remembered a password since) and show the result.
+    fn change_book(&mut self, change: impl FnOnce(&mut PasswordBook) -> bool) -> bool {
+        let Some(view) = self.book.as_mut() else { return false };
+        let updated = crate::passwords::update(change);
+        if let Some(mut book) = updated.clone() {
+            book.sort();
+            view.book = book;
+        }
+        self.ui().set_prompt_error(if updated.is_some() { SharedString::default() } else { "无法读取或保存密码本。".into() });
         self.refresh_book();
+        updated.is_some()
     }
 
     pub(super) fn book_remove(&mut self, index: i32) {
-        let Some(view) = self.book.as_mut() else { return };
-        if index >= 0 && (index as usize) < view.book.entries.len() {
-            view.book.entries.remove(index as usize);
-            self.save_book();
-        }
+        let Some(view) = self.book.as_ref() else { return };
+        let Some(entry) = usize::try_from(index).ok().and_then(|i| view.book.entries.get(i)) else { return };
+        let password = entry.password.clone();
+        self.change_book(|book| book.remove(&password));
     }
 
     pub(super) fn book_add(&mut self) {
         let ui = self.ui();
         let password = ui.get_prompt_input().to_string();
-        let Some(view) = self.book.as_mut() else { return };
+        if self.book.is_none() {
+            return;
+        }
         if password.is_empty() {
             ui.set_prompt_error("请输入要添加的密码。".into());
             return;
         }
-        if view.book.contains(&password) {
+        let mut added = false;
+        let saved = self.change_book(|book| {
+            added = book.add(&password, now());
+            added
+        });
+        if saved && !added {
             ui.set_prompt_error("这个密码已在密码本中。".into());
-            return;
+        } else if saved {
+            ui.set_prompt_input(SharedString::default());
         }
-        view.book.entries.push(Entry { password, uses: 0, last_used: now() });
-        view.book.sort();
-        view.book.entries.truncate(unbox_core::passbook::CAPACITY);
-        ui.set_prompt_input(SharedString::default());
-        self.save_book();
     }
 
     pub(super) fn book_reveal(&mut self, shown: bool) {

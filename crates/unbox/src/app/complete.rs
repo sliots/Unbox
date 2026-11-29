@@ -23,6 +23,8 @@ pub struct CompletionRequest {
     pub delivery_root: String,
     pub manifest: Manifest,
     pub recycle: bool,
+    /// Checked right before recycling: the user canceled meanwhile, keep the source.
+    pub recycle_veto: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub volumes: Vec<VolumeIdentity>,
     /// Status lines for the slow steps ("正在移入回收站…").
     pub status: Option<Box<dyn Fn(String) + Send + Sync>>,
@@ -330,15 +332,16 @@ pub fn complete(mut request: CompletionRequest) -> CompletionResult {
 
     // Inner archives that were unpacked follow the source archive: kept by default,
     // recycled with it when asked to.
+    let recycle = request.recycle && !request.recycle_veto.as_ref().is_some_and(|v| v.load(std::sync::atomic::Ordering::SeqCst));
     let mut volumes = request.volumes.clone();
-    if request.recycle {
+    if recycle {
         for item in final_manifest.items.iter().filter(|i| i.peeled && !i.is_dir) {
             volumes.push(crate::win::capture_identity(&format!("{}\\{}", plan.final_dir, item.path)));
         }
     }
     // The archive goes to the Recycle Bin, so it can always be restored; a volume without
     // a Recycle Bin (a network share) keeps the archive instead of deleting it.
-    if request.recycle && !volumes.is_empty() {
+    if recycle && !volumes.is_empty() {
         if let Some(status) = request.status.as_ref() {
             status("正在移入回收站…".into());
         }

@@ -33,6 +33,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unbox_core::ipc::*;
@@ -165,6 +166,8 @@ struct Controller {
     error_shown: bool,
     closing: bool,
     close_requested: bool,
+    /// Raised by a close request while the result is being committed: keep the source.
+    recycle_veto: Arc<AtomicBool>,
 
     total_bytes: u64,
     completed_bytes: u64,
@@ -360,6 +363,7 @@ fn run_window(job: Job, accepting: bool) -> i32 {
         error_shown: false,
         closing: false,
         close_requested: false,
+        recycle_veto: Arc::default(),
         total_bytes: 0,
         completed_bytes: 0,
         total_items: 1,
@@ -413,6 +417,7 @@ fn run_window(job: Job, accepting: bool) -> i32 {
     ui.on_open_folder(|| with_controller(|c| c.open_folder()));
     ui.on_prompt_accepted(|| with_controller(|c| c.prompt_accepted()));
     ui.on_prompt_dismissed(|| with_controller(|c| c.prompt_dismissed()));
+    ui.on_prompt_title_closed(|| with_controller(|c| c.prompt_title_closed()));
     ui.window().on_close_requested(|| {
         with_controller(|c| c.quit_all());
         slint::CloseRequestResponse::KeepWindowShown

@@ -167,6 +167,7 @@ pub fn extract_cli(args: &[std::ffi::OsString]) -> i32 {
                     plan: plan.clone(),
                     manifest_path: manifest.clone(),
                     recycle: options.recycle,
+                    recycle_veto: None,
                     status: None,
                 });
                 remove_manifest(&manifest);
