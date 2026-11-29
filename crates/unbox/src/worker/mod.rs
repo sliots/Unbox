@@ -388,6 +388,8 @@ struct InnerResult {
     unsafe_items: u32,
     missing: u32,
     completed: u64,
+    /// The password that opened this archive, if it needed one.
+    password: Option<Arc<ArchivePassword>>,
 }
 
 impl InnerResult {
@@ -405,6 +407,7 @@ impl InnerResult {
             unsafe_items: 0,
             missing: 0,
             completed: 0,
+            password: None,
         }
     }
 }
@@ -503,7 +506,7 @@ fn expand_inner(
         total_bytes: plan.declared_bytes,
         progress: Some(Arc::new(Progress::new(Phase::Inner, plan.all_sizes_known).at_layer(layer))),
         current_name: None,
-        password,
+        password: password.clone(),
         budget: budget.clone(),
     });
     let hr = unsafe { archive.Extract(std::ptr::null(), u32::MAX, 0, callback.as_raw()) };
@@ -553,6 +556,7 @@ fn expand_inner(
     } else {
         result.items = outcome.delivered;
         result.delivery_root = deliver_name;
+        result.password = password;
     }
     result
 }
@@ -808,7 +812,11 @@ pub fn run(raw_args: &[OsString]) -> i32 {
         return 2;
     };
 
-    let guesses = unbox_core::password::guesses(Path::new(&args.archive));
+    let settings = unbox_core::settings::UserSettings::load(&crate::app::settings_path());
+    let name_guesses = unbox_core::password::guesses(Path::new(&args.archive));
+    let remembered =
+        if settings.remember_passwords { crate::passwords::load().ranked(unbox_core::passbook::GUESS_LIMIT) } else { Vec::new() };
+    let guesses = unbox_core::passbook::merge_guesses(&name_guesses, &remembered);
     let password = Arc::new(ArchivePassword::with_guesses(guesses.clone()));
 
     let leaf = Path::new(&args.archive).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1112,6 +1120,7 @@ pub fn run(raw_args: &[OsString]) -> i32 {
     let mut policy_filtered = plan.policy_filtered;
     let mut total_items = count;
 
+    let mut inner_passwords: Vec<Arc<ArchivePassword>> = Vec::new();
     if !hard_failure && needs_inner {
         let inner = match streamed_inner.take() {
             Some(inner) => Some((inner, None)),
@@ -1128,6 +1137,7 @@ pub fn run(raw_args: &[OsString]) -> i32 {
         match inner {
             Some((inner, payload)) => match inner.kind {
                 InnerKind::Success => {
+                    inner_passwords.extend(inner.password.clone());
                     delivered = inner.items;
                     total_items = inner.total_items;
                     policy_filtered += inner.policy_filtered;
@@ -1173,7 +1183,8 @@ pub fn run(raw_args: &[OsString]) -> i32 {
     // as it is.
     let mut kept: Vec<DeliveredItem> = Vec::new();
     let mut layers = 0;
-    while !hard_failure && layers < MAX_PEELED_LAYERS && delivered.len() == 1 && !delivered[0].is_dir {
+    let max_layers = if settings.unpack_nested { MAX_PEELED_LAYERS } else { 0 };
+    while !hard_failure && layers < max_layers && delivered.len() == 1 && !delivered[0].is_dir {
         let item = &delivered[0];
         if item.rel_disk_path.contains(['\\', '/']) || sniff_archive(Path::new(&item.disk_path)).is_none() {
             break;
@@ -1183,6 +1194,7 @@ pub fn run(raw_args: &[OsString]) -> i32 {
         let inner = expand_inner(&lib, &staging, &payload, effective_cp, false, cp_explicit, args.inner_budget, inner_guesses, layers + 1);
         match inner.kind {
             InnerKind::Success if !inner.items.is_empty() => {
+                inner_passwords.extend(inner.password.clone());
                 // Move the archive just unpacked (and the ones kept before it) next to the
                 // new content, then drop the previous layer's directory.
                 let new_root = format!("{staging}\\{}", inner.delivery_root);
@@ -1233,6 +1245,13 @@ pub fn run(raw_args: &[OsString]) -> i32 {
     }
     drop(pinned_staging);
 
+    if !hard_failure && settings.remember_passwords {
+        remember_password(&password);
+        for inner in &inner_passwords {
+            remember_password(inner);
+        }
+    }
+
     let partial = user_skipped || unsafe_items > 0 || missing > 0;
     let status = if hard_failure {
         FinishStatus::Failed
@@ -1265,6 +1284,14 @@ pub fn run(raw_args: &[OsString]) -> i32 {
         volume_identities,
     })));
     status.exit_code()
+}
+
+/// Count the password that opened an archive in the password book (adding it when the
+/// user typed it; name guesses stay out).
+fn remember_password(password: &ArchivePassword) {
+    if let Some(text) = password.current_text() {
+        crate::passwords::record(&text, password.current_from_user());
+    }
 }
 
 /// COM must be initialised on the thread that talks to 7z.dll objects.

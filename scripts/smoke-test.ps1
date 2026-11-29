@@ -109,7 +109,6 @@ Check 'tar.gz is streamed: many files, ./ prefixes, recycle' {
     for ($i = 0; $i -lt 300; $i++) { Set-Content -LiteralPath (Join-Path $tree "a\b\f$i.txt") -Value "file $i" }
     $big = [byte[]]::new(3MB); [Random]::new(7).NextBytes($big)
     [IO.File]::WriteAllBytes((Join-Path $tree 'a\big.bin'), $big)
-    Copy-Item -LiteralPath (Join-Path $src '中文目录') -Destination $tree -Recurse
     $archive = Join-Path $dir 'many.tgz'
     tar -czf $archive -C $tree .
     if ($LASTEXITCODE -ne 0) { throw 'tar failed' }
@@ -119,7 +118,6 @@ Check 'tar.gz is streamed: many files, ./ prefixes, recycle' {
     Assert ($r.Out -eq $out) "target was '$($r.Out)'"
     Assert (@(Get-ChildItem -LiteralPath (Join-Path $out 'a\b') -File).Count -eq 300) "unexpected layout: $(Get-ChildItem -Recurse -Name $dir | Select-Object -First 20 | Out-String)"
     Assert ((Get-FileHash (Join-Path $out 'a\big.bin')).Hash -eq (Get-FileHash (Join-Path $tree 'a\big.bin')).Hash) 'big file mismatch'
-    Assert ((Get-Content -LiteralPath (Join-Path $out '中文目录\说明.txt') -Raw).Trim() -eq 'hello unbox') 'unicode name mismatch'
     Assert (-not (Test-Path -LiteralPath $archive)) "source archive was not recycled: $($r.Err)"
     Assert-NoLeftovers $dir
 }
@@ -142,7 +140,9 @@ Check 'damaged tar.gz is rejected without leftovers' {
     $dir = Join-Path $work 'tgz-bad'
     New-Item -ItemType Directory -Path $dir | Out-Null
     $good = Join-Path $dir 'good.tgz'
-    tar -czf $good -C $src .
+    # (Windows tar cannot store the non-ASCII sample names.)
+    tar -czf $good -C $work tgz-tree
+    if ($LASTEXITCODE -ne 0) { throw 'tar failed' }
     $bytes = [IO.File]::ReadAllBytes($good)
     $bytes[$bytes.Length - 6] = $bytes[$bytes.Length - 6] -bxor 0xFF
     [IO.File]::WriteAllBytes((Join-Path $dir 'bad.tgz'), $bytes)
@@ -280,6 +280,24 @@ if (Test-Path -LiteralPath $sevenZip) {
         $good = Invoke-Unbox @('extract', $archive, '--password', 'Not-Guessable-9')
         Assert ($good.Code -eq 0) "exit $($good.Code): $($good.Err)"
         Assert (Test-Path -LiteralPath (Join-Path $dir 'locked\root.txt')) 'missing root.txt'
+    }
+
+    Check 'password book: a typed password is remembered and tried first' {
+        $book = Invoke-Unbox @('passwords')
+        Assert ($book.Out -match '1 次\s+Not-Guessable-9') "book: $($book.Out)"
+        $dir = Join-Path $work 'pw-book'
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $archive = Join-Path $dir 'other-name.7z'
+        New-Encrypted $archive 'Not-Guessable-9' @('-mhe=on')
+        $r = Invoke-Unbox @('extract', $archive)
+        Assert ($r.Code -eq 0) "exit $($r.Code): $($r.Err)"
+        Assert (Test-Path -LiteralPath (Join-Path $dir 'other-name\root.txt')) 'missing root.txt'
+        $book = Invoke-Unbox @('passwords')
+        Assert ($book.Out -match '2 次\s+Not-Guessable-9') "book: $($book.Out)"
+        Assert (-not ($book.Out -match 'nope')) "a wrong password was kept: $($book.Out)"
+        $c = Invoke-Unbox @('passwords', 'clear')
+        Assert ($c.Code -eq 0) "clear exit $($c.Code): $($c.Err)"
+        Assert ((Invoke-Unbox @('passwords')).Out -match '空') 'book not cleared'
     }
 
     Check 'password guessed from a folder three levels up' {
@@ -431,13 +449,25 @@ Check 'register / status / unregister' {
     Assert ($s.Out -match '完整登记') "status: $($s.Out)"
     $icon = (Get-ItemProperty 'HKCU:\Software\Classes\Unbox.7z\DefaultIcon').'(default)'
     Assert ($icon -match 'unbox\.exe",-\d+$') "icon: $icon"
-    $menu = 'HKCU:\Software\Classes\SystemFileAssociations\.7z\shell\Unbox.ExtractHere'
-    $verb = (Get-ItemProperty "$menu\command").'(default)'
+    $menu = 'HKCU:\Software\Classes\SystemFileAssociations\.7z\shell\Unbox'
+    $sub = (Get-ItemProperty $menu).ExtendedSubCommandsKey
+    Assert ($sub -eq 'Unbox.Menu.Archive') "context menu: $sub"
+    $verb = (Get-ItemProperty "HKCU:\Software\Classes\$sub\shell\2here\command").'(default)'
     Assert ($verb -match 'unbox\.exe" --here "%1"$') "context menu: $verb"
+    $label = { (Get-ItemProperty 'HKCU:\Software\Classes\Unbox.Menu.Settings\shell\1PlaySound').MUIVerb }
+    $before = & $label
+    $t = Invoke-Unbox @('settings', 'toggle', 'PlaySound')
+    Assert ($t.Code -eq 0) "toggle exit $($t.Code): $($t.Err)"
+    $after = & $label
+    Assert ($before -ne $after -and $after -match '提示音') "label '$before' -> '$after'"
+    Invoke-Unbox @('settings', 'toggle', 'PlaySound') | Out-Null
+    Assert ((& $label) -eq $before) 'label did not switch back'
+    Assert (-not (Test-Path 'HKCU:\Software\Classes\SystemFileAssociations\.7z\shell\Unbox.ExtractHere')) 'legacy verb left behind'
     $u = Invoke-Unbox @('unregister')
     Assert ($u.Code -eq 0) "unregister exit $($u.Code): $($u.Err)"
     Assert (-not (Test-Path 'HKCU:\Software\Classes\Unbox.7z')) 'ProgID left behind'
     Assert (-not (Test-Path $menu)) 'context menu left behind'
+    Assert (-not (Test-Path 'HKCU:\Software\Classes\Unbox.Menu.Archive')) 'menu items left behind'
 }
 
 Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

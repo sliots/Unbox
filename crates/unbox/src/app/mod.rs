@@ -226,8 +226,13 @@ impl Controller {
         self.started.elapsed().as_secs_f64()
     }
 
-    fn save_settings(&self) {
+    /// Change the settings on disk: re-read first, so a switch flipped from the
+    /// right-click menu while this window was open is kept.
+    fn update_settings(&mut self, change: impl FnOnce(&mut UserSettings)) {
+        self.settings = UserSettings::load(&self.settings_path);
+        change(&mut self.settings);
         self.settings.save(&self.settings_path);
+        crate::assoc::refresh_settings_menu(&self.settings);
     }
 
     fn send(&self, command: WorkerCommand) {
@@ -590,8 +595,7 @@ impl Controller {
         let ui = self.ui();
         let expanded = !ui.get_expanded();
         ui.set_expanded(expanded);
-        self.settings.is_details_expanded = expanded;
-        self.save_settings();
+        self.update_settings(|s| s.is_details_expanded = expanded);
     }
 
     fn recycle_toggled(&mut self, checked: bool) {
@@ -601,12 +605,17 @@ impl Controller {
             self.prompt = PromptCtx::RecycleNotice;
             self.show_prompt(PromptKind::RecycleNotice, "移入回收站", "我知道了");
         } else {
-            self.settings.recycle_on_success = false;
-            self.save_settings();
+            self.update_settings(|s| s.recycle_on_success = false);
         }
     }
 
     fn open_folder(&mut self) {
+        self.show_result();
+        self.request_close();
+    }
+
+    /// Show what was delivered in Explorer.
+    fn show_result(&self) {
         if let Some(plan) = &self.plan {
             if let [only] = self.spread.as_slice() {
                 // "Extract here" with one entry: show it selected in its folder.
@@ -618,7 +627,6 @@ impl Controller {
                 let _ = Command::new("explorer.exe").arg(&plan.final_dir).spawn();
             }
         }
-        self.request_close();
     }
 
     /// Error details on the clipboard, to paste into a message or an issue.
@@ -720,24 +728,23 @@ impl Controller {
             PromptCtx::InvalidNames => {
                 let action = if ui.get_prompt_choice() == 0 { InvalidCharsAction::BatchRename } else { InvalidCharsAction::Skip };
                 if ui.get_prompt_remember() {
-                    self.settings.remember_invalid_action(action);
-                    self.save_settings();
+                    self.update_settings(|s| s.remember_invalid_action(action));
                 }
                 self.send(WorkerCommand::InvalidCharsResponse { action });
             }
             PromptCtx::Encoding(cps) => {
                 let cp = cps.get(ui.get_prompt_choice().max(0) as usize).copied().unwrap_or(0);
                 if ui.get_prompt_remember() && cp != 0 {
-                    self.settings.archive_code_page = cp;
-                    self.settings.remember_archive_code_page = true;
-                    self.save_settings();
+                    self.update_settings(|s| {
+                        s.archive_code_page = cp;
+                        s.remember_archive_code_page = true;
+                    });
                 }
                 self.send(WorkerCommand::EncodingResponse { cp });
             }
             PromptCtx::RecycleNotice => {
                 ui.set_recycle_checked(true);
-                self.settings.recycle_on_success = true;
-                self.save_settings();
+                self.update_settings(|s| s.recycle_on_success = true);
             }
             PromptCtx::Budget { phase, limit, intermediate, minimum, report } => {
                 let input = ui.get_prompt_input().trim().to_string();
@@ -775,8 +782,7 @@ impl Controller {
         match std::mem::replace(&mut self.prompt, PromptCtx::None) {
             PromptCtx::RecycleNotice => {
                 self.ui().set_recycle_checked(false);
-                self.settings.recycle_on_success = false;
-                self.save_settings();
+                self.update_settings(|s| s.recycle_on_success = false);
                 self.hide_prompt();
             }
             PromptCtx::Budget { report, .. } => {
@@ -1016,6 +1022,9 @@ impl Controller {
                         text.push_str(&r.message);
                     }
                     ui.set_path_info(text.into());
+                    if self.settings.open_folder_after {
+                        self.show_result();
+                    }
                     if !self.queue.is_empty() {
                         // More archives are waiting: go straight on to the next one.
                         self.task_done();
@@ -1071,6 +1080,7 @@ impl Controller {
         self._job = None;
         self.job = job;
         self.task += 1;
+        self.settings = UserSettings::load(&self.settings_path);
         self.plan = None;
         self.manifest_path.clear();
         self.attempt = Attempt::default();
@@ -1368,7 +1378,7 @@ fn finalize(request: FinalizeRequest) -> FinalOutcome {
 // Entry point
 // ---------------------------------------------------------------------------
 
-fn settings_path() -> PathBuf {
+pub(crate) fn settings_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("UnzipProxy").join("settings.json")
 }

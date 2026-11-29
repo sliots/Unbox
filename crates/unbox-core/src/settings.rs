@@ -18,6 +18,42 @@ pub struct UserSettings {
     pub remember_archive_code_page: bool,
     /// Play the chime when an extraction finishes (off unless turned on).
     pub play_sound: bool,
+    /// Keep passwords that worked in the password book and try them first.
+    pub remember_passwords: bool,
+    /// Unpack an archive found alone inside an archive (up to 4 layers).
+    pub unpack_nested: bool,
+    /// Open the destination folder once an extraction is delivered.
+    pub open_folder_after: bool,
+}
+
+/// A switch the context menu (and `unbox settings`) can flip.
+pub struct Toggle {
+    /// JSON key, also the name used on the command line.
+    pub key: &'static str,
+    pub label: &'static str,
+    pub get: fn(&UserSettings) -> bool,
+    pub set: fn(&mut UserSettings, bool),
+}
+
+pub const TOGGLES: &[Toggle] = &[
+    Toggle { key: "PlaySound", label: "完成时播放提示音", get: |s| s.play_sound, set: |s, v| s.play_sound = v },
+    Toggle {
+        key: "RecycleOnSuccess",
+        label: "解压成功后把压缩包移入回收站",
+        get: |s| s.recycle_on_success,
+        set: |s, v| s.recycle_on_success = v,
+    },
+    Toggle {
+        key: "OpenFolderAfter", label: "解压完成后打开文件夹", get: |s| s.open_folder_after, set: |s, v| s.open_folder_after = v
+    },
+    Toggle { key: "UnpackNested", label: "自动解开套娃压缩包", get: |s| s.unpack_nested, set: |s, v| s.unpack_nested = v },
+    Toggle {
+        key: "RememberPasswords", label: "记住成功使用的密码", get: |s| s.remember_passwords, set: |s, v| s.remember_passwords = v
+    },
+];
+
+pub fn toggle(key: &str) -> Option<&'static Toggle> {
+    TOGGLES.iter().find(|t| t.key.eq_ignore_ascii_case(key))
 }
 
 impl Default for UserSettings {
@@ -30,6 +66,9 @@ impl Default for UserSettings {
             archive_code_page: 0,
             remember_archive_code_page: false,
             play_sound: false,
+            remember_passwords: true,
+            unpack_nested: true,
+            open_folder_after: false,
         }
     }
 }
@@ -85,7 +124,21 @@ mod tests {
         assert!(s.recycle_on_success && s.is_details_expanded);
         assert!(!s.play_sound, "the chime is off unless turned on");
         assert_eq!(s.remembered_invalid_action(), Some(InvalidCharsAction::Skip));
+        assert!(s.remember_passwords && s.unpack_nested && !s.open_folder_after, "new switches keep their defaults");
         let partial: UserSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(partial, UserSettings::default());
+    }
+
+    #[test]
+    fn toggles_flip_their_field() {
+        let mut s = UserSettings::default();
+        for t in TOGGLES {
+            let before = (t.get)(&s);
+            (t.set)(&mut s, !before);
+            assert_eq!((t.get)(&s), !before, "{}", t.key);
+            let json = serde_json::to_string(&s).unwrap();
+            assert!(json.contains(t.key), "{} is the JSON key", t.key);
+        }
+        assert!(toggle("playsound").is_some());
     }
 }

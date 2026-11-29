@@ -7,6 +7,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use unbox_core::catalog::{associated, ArchiveFormat};
+use unbox_core::settings::{Toggle, UserSettings, TOGGLES};
 use winreg::enums::*;
 use winreg::{RegKey, RegValue};
 
@@ -46,20 +47,90 @@ fn open_command(exe: &Path) -> String {
     format!("\"{}\" \"%1\"", exe.display())
 }
 
-/// Right-click verbs, added to every catalog extension whichever app opens it.
-const MENU_VERBS: [(&str, &str, bool); 2] =
-    [("Unbox.Extract", "用 Unbox 解压", false), ("Unbox.ExtractHere", "用 Unbox 解压到当前文件夹", true)];
+/// The right-click menu: one "Unbox" entry per catalog extension (whichever app opens
+/// it), whose sub-items live in shared keys under `Software\Classes`.
+const MENU_VERB: &str = "Unbox";
+/// Verbs of Unbox 2.0.9 – 2.0.12 (two top-level entries), removed on register.
+const LEGACY_VERBS: [&str; 2] = ["Unbox.Extract", "Unbox.ExtractHere"];
+const ARCHIVE_MENU: &str = "Unbox.Menu.Archive";
+const SETTINGS_MENU: &str = "Unbox.Menu.Settings";
 
-fn verb_command(exe: &Path, here: bool) -> String {
-    if here {
-        format!("\"{}\" --here \"%1\"", exe.display())
-    } else {
+/// Sub-items: key (sorted by name in the menu), label, arguments before "%1", and
+/// whether a separator goes above.
+const ARCHIVE_ITEMS: &[(&str, &str, &str, bool)] = &[("1extract", "解压", "", false), ("2here", "解压到当前文件夹", "--here", false)];
+
+/// The settings sub-menu entry shown at the bottom of each menu.
+const SETTINGS_ITEM: &str = "9settings";
+const ECF_SEPARATORBEFORE: u32 = 0x20;
+
+fn verb_command(exe: &Path, args: &str) -> String {
+    if args.is_empty() {
         open_command(exe)
+    } else {
+        format!("\"{}\" {args} \"%1\"", exe.display())
     }
 }
 
 fn menu_key(suffix: &str, verb: &str) -> String {
     format!(r"SystemFileAssociations\{suffix}\shell\{verb}")
+}
+
+fn write_items(classes: &RegKey, menu: &str, exe: &Path, items: &[(&str, &str, &str, bool)]) -> std::io::Result<()> {
+    let _ = classes.delete_subkey_all(menu);
+    let icon = format!("\"{}\",0", exe.display());
+    for (key, label, args, separator) in items {
+        let (item, _) = classes.create_subkey(format!(r"{menu}\shell\{key}"))?;
+        item.set_value("MUIVerb", label)?;
+        item.set_value("Icon", &icon)?;
+        // Any number of selected archives: each is queued in one window.
+        item.set_value("MultiSelectModel", &"Player")?;
+        if *separator {
+            item.set_value("CommandFlags", &ECF_SEPARATORBEFORE)?;
+        }
+        let (cmd, _) = item.create_subkey("command")?;
+        cmd.set_value("", &verb_command(exe, args))?;
+    }
+    let (settings, _) = classes.create_subkey(format!(r"{menu}\shell\{SETTINGS_ITEM}"))?;
+    settings.set_value("MUIVerb", &"Unbox 设置")?;
+    settings.set_value("Icon", &icon)?;
+    settings.set_value("CommandFlags", &ECF_SEPARATORBEFORE)?;
+    settings.set_value("ExtendedSubCommandsKey", &SETTINGS_MENU)?;
+    Ok(())
+}
+
+fn toggle_label(toggle: &Toggle, settings: &UserSettings) -> String {
+    format!("{}：{}", toggle.label, if (toggle.get)(settings) { "开" } else { "关" })
+}
+
+/// The settings sub-menu: one switch per setting, labelled with its current state, and
+/// clearing the password book.
+fn write_settings_menu(classes: &RegKey, exe: &Path, settings: &UserSettings) -> std::io::Result<()> {
+    let _ = classes.delete_subkey_all(SETTINGS_MENU);
+    for (i, toggle) in TOGGLES.iter().enumerate() {
+        let (item, _) = classes.create_subkey(format!(r"{SETTINGS_MENU}\shell\{}{}", i + 1, toggle.key))?;
+        item.set_value("MUIVerb", &toggle_label(toggle, settings))?;
+        let (cmd, _) = item.create_subkey("command")?;
+        cmd.set_value("", &format!("\"{}\" settings toggle {}", exe.display(), toggle.key))?;
+    }
+    let (clear, _) = classes.create_subkey(format!(r"{SETTINGS_MENU}\shell\9ClearPasswords"))?;
+    clear.set_value("MUIVerb", &"清空密码本")?;
+    clear.set_value("CommandFlags", &ECF_SEPARATORBEFORE)?;
+    let (cmd, _) = clear.create_subkey("command")?;
+    cmd.set_value("", &format!("\"{}\" passwords clear", exe.display()))?;
+    Ok(())
+}
+
+/// Bring the settings labels in line with `settings` (after a change made in the window
+/// or from the menu). Nothing happens when the menu is not registered.
+pub fn refresh_settings_menu(settings: &UserSettings) {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(classes) = hkcu.open_subkey_with_flags(r"Software\Classes", KEY_ALL_ACCESS) else { return };
+    let Ok(menu) = classes.open_subkey(format!(r"{SETTINGS_MENU}\shell")) else { return };
+    for (i, toggle) in TOGGLES.iter().enumerate() {
+        if let Ok(item) = menu.open_subkey_with_flags(format!("{}{}", i + 1, toggle.key), KEY_SET_VALUE) {
+            let _ = item.set_value("MUIVerb", &toggle_label(toggle, settings));
+        }
+    }
 }
 
 fn prog_id(format: &ArchiveFormat) -> String {
@@ -103,17 +174,17 @@ pub fn register(exe: &Path) -> std::io::Result<usize> {
         open_with.set_raw_value(&id, &RegValue { vtype: REG_NONE, bytes: Vec::new().into() })?;
         assoc.set_value(&format.suffix, &id)?;
 
-        for (verb, label, here) in MENU_VERBS {
-            let (key, _) = classes.create_subkey(menu_key(&format.suffix, verb))?;
-            key.set_value("MUIVerb", &label)?;
-            key.set_value("Icon", &format!("\"{exe_text}\",0"))?;
-            // Any number of selected archives: each is queued in one window.
-            key.set_value("MultiSelectModel", &"Player")?;
-            let (cmd, _) = key.create_subkey("command")?;
-            cmd.set_value("", &verb_command(exe, here))?;
+        for verb in LEGACY_VERBS {
+            let _ = classes.delete_subkey_all(menu_key(&format.suffix, verb));
         }
+        let (key, _) = classes.create_subkey(menu_key(&format.suffix, MENU_VERB))?;
+        key.set_value("MUIVerb", &"Unbox")?;
+        key.set_value("Icon", &format!("\"{exe_text}\",0"))?;
+        key.set_value("ExtendedSubCommandsKey", &ARCHIVE_MENU)?;
         count += 1;
     }
+    write_items(&classes, ARCHIVE_MENU, exe, ARCHIVE_ITEMS)?;
+    write_settings_menu(&classes, exe, &UserSettings::load(&crate::app::settings_path()))?;
     notify_shell();
     Ok(count)
 }
@@ -167,7 +238,7 @@ pub fn unregister() -> Vec<String> {
             if owned_mapping {
                 let _ = assoc.as_ref().unwrap().delete_value(ext);
             }
-            for (verb, _, _) in MENU_VERBS {
+            for verb in LEGACY_VERBS {
                 let key = menu_key(ext, verb);
                 let ours = classes
                     .open_subkey(format!(r"{key}\command"))
@@ -179,6 +250,16 @@ pub fn unregister() -> Vec<String> {
                     }
                 }
             }
+            let key = menu_key(ext, MENU_VERB);
+            let ours = classes
+                .open_subkey(&key)
+                .and_then(|k| k.get_value::<String, _>("ExtendedSubCommandsKey"))
+                .is_ok_and(|v| v.starts_with("Unbox.Menu."));
+            if ours {
+                if let Err(e) = classes.delete_subkey_all(&key) {
+                    failures.push(format!("{key} - {e}"));
+                }
+            }
         }
         if let Some(registered) = &registered {
             if registered.get_value::<String, _>(id).ok().as_deref() == Some(cap_path.as_str()) {
@@ -187,6 +268,13 @@ pub fn unregister() -> Vec<String> {
         }
         if cap.is_some() {
             let _ = hkcu.delete_subkey_all(format!(r"Software\{id}"));
+        }
+    }
+    for menu in [ARCHIVE_MENU, SETTINGS_MENU] {
+        if let Err(e) = classes.delete_subkey_all(menu) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                failures.push(format!("{menu} - {e}"));
+            }
         }
     }
     for exe in ["unbox.exe", "Unbox.exe", "UnzipProxy.exe"] {
@@ -220,12 +308,17 @@ pub fn status(exe: &Path) -> String {
                 .and_then(|k| k.get_value::<String, _>(""))
                 .is_ok_and(|c| c == command)
             && hkcu.open_subkey(format!(r"Software\Classes\{}\OpenWithProgids", format.suffix)).is_ok_and(|k| k.get_raw_value(&id).is_ok())
-            && MENU_VERBS.iter().all(|(verb, _, here)| {
-                hkcu.open_subkey(format!(r"Software\Classes\{}\command", menu_key(&format.suffix, verb)))
-                    .and_then(|k| k.get_value::<String, _>(""))
-                    .is_ok_and(|c| c == verb_command(exe, *here))
-            })
+            && hkcu
+                .open_subkey(format!(r"Software\Classes\{}", menu_key(&format.suffix, MENU_VERB)))
+                .and_then(|k| k.get_value::<String, _>("ExtendedSubCommandsKey"))
+                .is_ok_and(|v| v == ARCHIVE_MENU)
     });
+    let menu_ok = ARCHIVE_ITEMS.iter().all(|(key, _, args, _)| {
+        hkcu.open_subkey(format!(r"Software\Classes\{ARCHIVE_MENU}\shell\{key}\command"))
+            .and_then(|k| k.get_value::<String, _>(""))
+            .is_ok_and(|c| c == verb_command(exe, args))
+    });
+    let ok = ok && menu_ok;
     if ok && registered.as_deref() == Some(CAPABILITIES) {
         format!("完整登记（{total} 项，含右键菜单）")
     } else {
@@ -255,7 +348,88 @@ const HELP: &str = "Unbox — 双击即解压
   unbox status             查看关联状态
   unbox extract <压缩包> [--password <密码>] [--skip-invalid] [--cp <代码页>] [--recycle] [--here] [--to <文件夹>]
                            无窗口解压，成功时输出目标目录（退出码 0 成功 / 2 部分完成 / 1 失败）
+  unbox settings [toggle|on|off <名称>]
+                           查看或切换设置（右键菜单“Unbox 设置”里也能切换）：
+                           PlaySound / RecycleOnSuccess / OpenFolderAfter / UnpackNested / RememberPasswords
+  unbox passwords [clear | remove <密码>]
+                           查看密码本（按成功次数排序）、清空或删除一条
   unbox --version          显示版本";
+
+/// `unbox settings …`: print the switches, or flip one and relabel the menu.
+fn settings_cli(args: &[OsString]) -> i32 {
+    let path = crate::app::settings_path();
+    let mut settings = UserSettings::load(&path);
+    let words: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => {
+            for toggle in TOGGLES {
+                println!("{:<18} {}  {}", toggle.key, if (toggle.get)(&settings) { "开" } else { "关" }, toggle.label);
+            }
+            0
+        }
+        [action @ ("toggle" | "on" | "off"), name] => {
+            let Some(toggle) = unbox_core::settings::toggle(name) else {
+                eprintln!("未知设置：{name}");
+                return 1;
+            };
+            let value = match *action {
+                "on" => true,
+                "off" => false,
+                _ => !(toggle.get)(&settings),
+            };
+            (toggle.set)(&mut settings, value);
+            settings.save(&path);
+            refresh_settings_menu(&settings);
+            println!("{}：{}", toggle.label, if value { "开" } else { "关" });
+            0
+        }
+        _ => {
+            eprintln!("用法：unbox settings [toggle|on|off <名称>]");
+            1
+        }
+    }
+}
+
+/// `unbox passwords …`: list, clear or remove remembered passwords.
+fn passwords_cli(args: &[OsString]) -> i32 {
+    let words: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => {
+            let mut book = crate::passwords::load();
+            book.sort();
+            if book.entries.is_empty() {
+                println!("密码本是空的。");
+            }
+            for entry in &book.entries {
+                println!("{:>4} 次  {}", entry.uses, entry.password);
+            }
+            0
+        }
+        ["clear"] => {
+            if crate::passwords::clear() {
+                println!("已清空密码本。");
+                0
+            } else {
+                eprintln!("无法清空密码本。");
+                1
+            }
+        }
+        ["remove", password] => {
+            let mut book = crate::passwords::load();
+            if book.remove(password) && crate::passwords::save(&book) {
+                println!("已删除。");
+                0
+            } else {
+                eprintln!("密码本里没有这一条。");
+                1
+            }
+        }
+        _ => {
+            eprintln!("用法：unbox passwords [clear | remove <密码>]");
+            1
+        }
+    }
+}
 
 pub fn cli(command: &str, args: &[OsString]) -> i32 {
     let exe = stable_exe();
@@ -290,6 +464,8 @@ pub fn cli(command: &str, args: &[OsString]) -> i32 {
             println!("[关联状态] {}", status(&exe));
             0
         }
+        "settings" => settings_cli(args),
+        "passwords" => passwords_cli(args),
         "--version" | "-V" => {
             println!("unbox {}", env!("CARGO_PKG_VERSION"));
             0
