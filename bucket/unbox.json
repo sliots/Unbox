@@ -1,5 +1,5 @@
 {
-    "version": "2.0.15",
+    "version": "2.0.16",
     "description": "双击即解压：Windows 11 复制对话框风格的解压代理（7-Zip ZS 引擎）",
     "homepage": "https://github.com/sliots/Unbox",
     "license": "MIT,LGPL-2.1-or-later",
@@ -10,11 +10,11 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/sliots/Unbox/releases/download/v2.0.15/Unbox-v2.0.15-win-x64.zip",
-            "hash": "fd1006e6187389b7999231b0f5d2380e79102f2993ba6479d793f3ead2e50273"
+            "url": "https://github.com/sliots/Unbox/releases/download/v2.0.16/Unbox-v2.0.16-win-x64.zip",
+            "hash": "ddadc9039621f0ffac0252013465e77501aa5fa084b35bcf77245b388fc0d2ec"
         }
     },
-    "extract_dir": "Unbox-v2.0.15-win-x64",
+    "extract_dir": "Unbox-v2.0.16-win-x64",
     "bin": "unbox.exe",
     "shortcuts": [
         [
