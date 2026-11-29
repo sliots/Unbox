@@ -544,8 +544,9 @@ pub fn run(raw: &[OsString]) -> i32 {
     }
     let temps = {
         let mut volumes = volumes.lock().unwrap();
+        let paths = volumes.paths();
         volumes.files.clear(); // Close every volume before it is renamed.
-        volumes.paths()
+        paths
     };
     let discard = || {
         for path in &temps {
