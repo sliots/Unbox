@@ -34,12 +34,14 @@ impl Controller {
     fn show_pack_options(&mut self) {
         self.pack_update = None;
         let ui = self.ui();
-        ui.set_pack_format(0);
-        ui.set_pack_level(2);
-        ui.set_pack_volume(0);
+        // Start from what was picked last time (re-read: another window may have packed since).
+        let last = UserSettings::load(&self.settings_path);
+        ui.set_pack_format(if last.pack_format == "7z" { 1 } else { 0 });
+        ui.set_pack_level(last.pack_level.min(3) as i32);
+        ui.set_pack_volume(last.pack_volume.min(4) as i32);
         ui.set_pack_password(SharedString::default());
         ui.set_pack_password2(SharedString::default());
-        ui.set_pack_encrypt_names(false);
+        ui.set_pack_encrypt_names(last.pack_encrypt_names);
         self.prompt = PromptCtx::Pack;
         self.show_prompt(PromptKind::Pack, &format!("压缩 {} 个项目", self.pack_items.len()), "开始压缩");
         self.pack_target_changed();
@@ -79,7 +81,7 @@ impl Controller {
     }
 
     /// The options sheet was confirmed: `None` keeps it open (the error is shown).
-    pub(super) fn pack_options_from_ui(&self) -> Option<PackOptions> {
+    pub(super) fn pack_options_from_ui(&mut self) -> Option<PackOptions> {
         let ui = self.ui();
         let password = ui.get_pack_password().to_string();
         if password != ui.get_pack_password2().as_str() {
@@ -87,11 +89,25 @@ impl Controller {
             return None;
         }
         let format = if ui.get_pack_format() == 1 { "7z" } else { "zip" };
+        let level = ui.get_pack_level().clamp(0, 3) as u32;
+        let volume = ui.get_pack_volume().clamp(0, 4) as u32;
+        let encrypt_names = ui.get_pack_encrypt_names();
+        // Remember the choices for next time; adding to an archive dictates its
+        // format, so that pick does not replace the remembered one.
+        let new_archive = self.pack_update.is_none();
+        self.update_settings(|s| {
+            if new_archive {
+                s.pack_format = format.into();
+            }
+            s.pack_level = level;
+            s.pack_volume = volume;
+            s.pack_encrypt_names = encrypt_names;
+        });
         Some(PackOptions {
             format: format.into(),
-            level: [0, 1, 5, 9][ui.get_pack_level().clamp(0, 3) as usize],
-            volume: [0, 100 * MIB, 700 * MIB, 1024 * MIB, 4092 * MIB][ui.get_pack_volume().clamp(0, 4) as usize],
-            encrypt_names: format == "7z" && !password.is_empty() && ui.get_pack_encrypt_names(),
+            level: [0, 1, 5, 9][level as usize],
+            volume: [0, 100 * MIB, 700 * MIB, 1024 * MIB, 4092 * MIB][volume as usize],
+            encrypt_names: format == "7z" && !password.is_empty() && encrypt_names,
             password: (!password.is_empty()).then_some(password),
             update: self.pack_update.clone(),
         })

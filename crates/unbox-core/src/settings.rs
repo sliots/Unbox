@@ -24,6 +24,12 @@ pub struct UserSettings {
     pub unpack_nested: bool,
     /// Open the destination folder once an extraction is delivered.
     pub open_folder_after: bool,
+    /// Last choices in the "压缩…" sheet (never the password): `zip` or `7z`,
+    /// the level and volume rows as picked, and whether 7z names were encrypted.
+    pub pack_format: String,
+    pub pack_level: u32,
+    pub pack_volume: u32,
+    pub pack_encrypt_names: bool,
 }
 
 /// A switch the context menu (and `unbox settings`) can flip.
@@ -69,6 +75,10 @@ impl Default for UserSettings {
             remember_passwords: true,
             unpack_nested: true,
             open_folder_after: false,
+            pack_format: "zip".into(),
+            pack_level: 2,
+            pack_volume: 0,
+            pack_encrypt_names: false,
         }
     }
 }
@@ -127,6 +137,7 @@ mod tests {
         assert!(s.remember_passwords && s.unpack_nested && !s.open_folder_after, "new switches keep their defaults");
         let partial: UserSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(partial, UserSettings::default());
+        assert_eq!((partial.pack_format.as_str(), partial.pack_level), ("zip", 2), "standard ZIP until something else was picked");
     }
 
     #[test]

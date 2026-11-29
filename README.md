@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/sliots/Unbox/releases">
-    <img src="https://img.shields.io/badge/Version-v2.0.15-00C853?style=for-the-badge&logo=github&labelColor=000000" alt="Release">
+    <img src="https://img.shields.io/badge/Version-v2.0.16-00C853?style=for-the-badge&logo=github&labelColor=000000" alt="Release">
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows_11_%7C_10-0078D4?style=for-the-badge&logo=windows&labelColor=000000" alt="Platform">
   <img src="https://img.shields.io/badge/Core-Rust_%7C_Slint-B7410E?style=for-the-badge&logo=rust&labelColor=000000" alt="Core">
@@ -41,7 +41,7 @@
 | 外壳 | WPF / .NET 10（需安装桌面运行时） | **Rust + Slint**（Skia 渲染），`unbox.exe` 自带 VC++ 运行库，无需额外安装 |
 | 解压核心 | 独立 C++ `UnzipWorker.exe` | 同一个 `unbox.exe --worker` 子进程，仍隔离加载 7z.dll，并由任务对象托管 |
 | 文件关联 | PowerShell 脚本 + `安装与卸载.cmd` | `unbox register / unregister / status`，图标内嵌在 exe 中；右键菜单只加一个**折叠的“Unbox”子菜单**——压缩包上：解压 / 解压到当前文件夹 / 选择要解压的文件… / 测试压缩包 / 压缩为 ZIP / 压缩为 7Z / 压缩… / Unbox 设置；其他文件和文件夹上：压缩为 ZIP / 压缩为 7Z / 压缩… / Unbox 设置（Windows 11 在“显示更多选项”里） |
-| 压缩 | — | 右键“压缩为 ZIP / 7Z”，同时选中的多个文件和文件夹压成一个包（单项以它的名字命名，多项以所在文件夹命名，重名自动加 ` (2)`），进度显示在同一个窗口里；先写临时文件，完成后才改名，取消或失败不留半成品。右键“**压缩…**”可选格式、压缩级别（仅存储 / 快速 / 标准 / 最高）、**密码**（ZIP 用 AES-256，7Z 可同时加密文件名）、**分卷**（100 MB / 700 MB / 1 GB / 4 GB），或**添加到已有的 ZIP / 7Z**（同名文件被替换，新版本写完才替换原包）；命令行 `unbox compress` |
+| 压缩 | — | 右键“压缩为 ZIP / 7Z”，同时选中的多个文件和文件夹压成一个包（单项以它的名字命名，多项以所在文件夹命名，重名自动加 ` (2)`），进度显示在同一个窗口里；先写临时文件，完成后才改名，取消或失败不留半成品。右键“**压缩…**”可选格式、压缩级别（仅存储 / 快速 / 标准 / 最高）、**密码**（ZIP 用 AES-256，7Z 可同时加密文件名）、**分卷**（100 MB / 700 MB / 1 GB / 4 GB），或**添加到已有的 ZIP / 7Z**（同名文件被替换，新版本写完才替换原包）；下次打开会沿用上次选的格式、级别和分卷（密码不保存）；命令行 `unbox compress` |
 | 只解一部分 | — | 右键“选择要解压的文件…”或**按住 Shift 双击**，先以目录树列出内容（大小、勾选框，文件夹可整体勾选），只解压勾选的文件；只解了一部分时不会把压缩包移入回收站（命令行 `--only <文字>`） |
 | 多个压缩包 | 每个一个窗口 | 一次打开多个（多选后回车或右键解压，或解压途中再双击一个）时**在同一个窗口里依次解压**，显示“2/5”；窗口底部的“接下来还有 N 个”可展开队列，把某个提到下一个或移出队列；标题栏的关闭按钮会放弃整个队列 |
 | 分发 | 手动下载便携包 | GitHub Actions 自动构建、测试、发布；**支持 Scoop 安装** |
@@ -103,7 +103,7 @@ scoop install https://raw.githubusercontent.com/sliots/Unbox/rust/bucket/unbox.j
 
 ### 便携包
 
-从 [Releases](https://github.com/sliots/Unbox/releases) 下载 `Unbox-v2.0.15-win-x64.zip`（可用同页的 `SHA256SUMS.txt` 校验），解压到常用目录后执行：
+从 [Releases](https://github.com/sliots/Unbox/releases) 下载 `Unbox-v2.0.16-win-x64.zip`（可用同页的 `SHA256SUMS.txt` 校验），解压到常用目录后执行：
 
 ```powershell
 .\unbox.exe register      # 登记关联并打开“默认应用”设置
@@ -165,7 +165,7 @@ unbox passwords remove <密码>         # 删除一条；unbox passwords clear �
 cargo build --release -p unbox            # target\release\unbox.exe
 copy assets\7z.dll target\release\        # 7z.dll 需与 unbox.exe 同目录
 .\scripts\package.ps1                     # 生成 dist\Unbox-v<版本>-win-x64.zip 与 SHA256SUMS.txt
-.\scripts\smoke-test.ps1 -PackageDir dist\Unbox-v2.0.15-win-x64
+.\scripts\smoke-test.ps1 -PackageDir dist\Unbox-v2.0.16-win-x64
 ```
 
 在 macOS / Linux 上交叉编译（需要 LLVM 提供 `clang-cl`、`llvm-rc`，首次会自动下载 MSVC CRT 与 Windows SDK）：
@@ -192,7 +192,7 @@ bucket/unbox.json   Scoop 清单（发布时由 CI 自动更新版本与哈希�
 - **发布**（`.github/workflows/release.yml`）：推送与 `Cargo.toml` 版本一致的标签即可：
 
   ```bash
-  git tag v2.0.15 && git push origin v2.0.15
+  git tag v2.0.16 && git push origin v2.0.16
   ```
 
   工作流会构建、测试、创建 GitHub Release（zip + SHA256SUMS.txt），并把新版本号与哈希写回 `rust` 分支的 `bucket/unbox.json`。
