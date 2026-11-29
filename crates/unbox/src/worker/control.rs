@@ -15,6 +15,7 @@ struct State {
     password_skipped: bool,
     invalid_action: Option<InvalidCharsAction>,
     encoding: Option<u32>,
+    selection: Option<Vec<u32>>,
 }
 
 pub struct Control {
@@ -100,6 +101,10 @@ impl Control {
                 self.state.lock().unwrap().encoding = Some(cp);
                 self.changed.notify_all();
             }
+            WorkerCommand::Selection { indices } => {
+                self.state.lock().unwrap().selection = Some(indices);
+                self.changed.notify_all();
+            }
             WorkerCommand::Start => {}
         }
     }
@@ -155,9 +160,19 @@ impl Control {
     }
 
     fn wait_answer<T>(&self, event: WorkerEvent, take: impl Fn(&mut State) -> Option<T>, reset: impl Fn(&mut State)) -> Result<T, bool> {
+        self.wait_answer_for(event, Duration::from_secs(600), take, reset)
+    }
+
+    fn wait_answer_for<T>(
+        &self,
+        event: WorkerEvent,
+        patience: Duration,
+        take: impl Fn(&mut State) -> Option<T>,
+        reset: impl Fn(&mut State),
+    ) -> Result<T, bool> {
         reset(&mut self.state.lock().unwrap());
         self.send(&event);
-        let deadline = std::time::Instant::now() + Duration::from_secs(600);
+        let deadline = std::time::Instant::now() + patience;
         let mut state = self.state.lock().unwrap();
         loop {
             if state.canceled {
@@ -181,6 +196,11 @@ impl Control {
 
     pub fn ask_encoding(&self, event: WorkerEvent) -> Result<u32, bool> {
         self.wait_answer(event, |s| s.encoding.take(), |s| s.encoding = None)
+    }
+
+    /// Browsing a listing may take a while: the answer is awaited for up to a day.
+    pub fn ask_selection(&self, event: WorkerEvent) -> Result<Vec<u32>, bool> {
+        self.wait_answer_for(event, Duration::from_secs(24 * 3600), |s| s.selection.take(), |s| s.selection = None)
     }
 }
 

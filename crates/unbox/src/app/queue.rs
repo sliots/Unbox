@@ -29,6 +29,9 @@ pub struct Job {
     /// Extract into this folder instead of the archive's own.
     #[serde(default)]
     pub to: Option<PathBuf>,
+    /// List the entries first and extract only the ones picked.
+    #[serde(default)]
+    pub preview: bool,
 }
 
 const ACCEPTED: u8 = 1;

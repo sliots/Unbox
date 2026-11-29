@@ -47,6 +47,8 @@ struct Args {
     budget: u64,
     inner_budget: u64,
     managed: bool,
+    /// List the entries and extract only the ones the user picks.
+    preview: bool,
 }
 
 fn error(message: impl Into<String>, reason: Option<&str>) {
@@ -64,6 +66,7 @@ fn parse_args(args: &[OsString]) -> Result<Args, ()> {
             "--manifest" => out.manifest = iter.next().unwrap_or_default(),
             "--cp" => out.code_page = iter.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--managed" => out.managed = true,
+            "--preview" => out.preview = true,
             "--max-output-bytes" | "--max-inner-output-bytes" => {
                 let value = iter.next().and_then(|v| parse_budget(&v)).ok_or(())?;
                 if arg == "--max-output-bytes" {
@@ -390,6 +393,9 @@ struct InnerResult {
     completed: u64,
     /// The password that opened this archive, if it needed one.
     password: Option<Arc<ArchivePassword>>,
+    /// Failed on damaged data, with what was decoded kept in `delivery_root`.
+    salvage: bool,
+    damaged: Vec<String>,
 }
 
 impl InnerResult {
@@ -408,6 +414,8 @@ impl InnerResult {
             missing: 0,
             completed: 0,
             password: None,
+            salvage: false,
+            damaged: Vec::new(),
         }
     }
 }
@@ -679,8 +687,18 @@ fn stream_compound_tar(
         hr = S_OK;
     }
     let outer_failed = hr != S_OK || outer_outcome.has_error || outer_outcome.missing > 0;
+    let outer_damaged = outer_outcome.crc_error || outer_outcome.data_error;
     match consumed {
         _ if control().canceled() => result.kind = InnerKind::Canceled,
+        Consumed::Done { outcome, .. } if outer_failed => {
+            // A truncated or corrupt .tar.gz: what the TAR reader got out is kept aside.
+            if outer_damaged && outcome.delivered.iter().any(|i| !i.is_dir) {
+                result.salvage = true;
+                result.damaged = outcome.damaged;
+                result.items = outcome.delivered;
+                result.delivery_root = deliver_name.clone();
+            }
+        }
         _ if outer_failed => {}
         Consumed::NotTar => result.reason = "inner_not_tar".into(),
         Consumed::Failed => result.reason = "corrupted_inner_archive".into(),
@@ -712,10 +730,15 @@ fn stream_compound_tar(
                 result.kind = InnerKind::Success;
                 result.items = outcome.delivered;
                 result.delivery_root = deliver_name;
+            } else if is_salvageable_reason(&result.reason) && outcome.delivered.iter().any(|i| !i.is_dir) {
+                result.salvage = true;
+                result.damaged = outcome.damaged;
+                result.items = outcome.delivered;
+                result.delivery_root = deliver_name;
             }
         }
     }
-    if result.kind != InnerKind::Success {
+    if result.kind != InnerKind::Success && !result.salvage {
         let _ = std::fs::remove_dir_all(&deliver_dir);
     }
     (hr, outer_outcome, result)
@@ -949,6 +972,47 @@ pub fn run(raw_args: &[OsString]) -> i32 {
         }
     }
 
+    // Preview: the user picks the entries; the rest is left in the archive.
+    let mut selected_only = false;
+    if args.preview {
+        let items: Vec<ListItem> = (0..count)
+            .filter(|&i| plan.to_extract[i as usize])
+            .map(|i| ListItem {
+                index: i,
+                path: plan.target_paths[i as usize].clone(),
+                size: item_property(&archive, i, prop::SIZE).as_u64().unwrap_or(0),
+                is_dir: item_property(&archive, i, prop::IS_DIR).as_bool(),
+            })
+            .collect();
+        match control().ask_selection(WorkerEvent::Listing { items }) {
+            Ok(indices) => {
+                let chosen: std::collections::HashSet<u32> = indices.into_iter().collect();
+                plan.declared_bytes = 0;
+                for i in 0..count {
+                    let slot = &mut plan.to_extract[i as usize];
+                    if *slot && !chosen.contains(&i) {
+                        *slot = false;
+                        selected_only = true;
+                    }
+                    if *slot && !item_property(&archive, i, prop::IS_DIR).as_bool() {
+                        let size = item_property(&archive, i, prop::SIZE).as_u64().unwrap_or(0);
+                        plan.declared_bytes = plan.declared_bytes.saturating_add(size);
+                    }
+                }
+                plan.illegal.retain(|&i| plan.to_extract[i as usize]);
+            }
+            Err(canceled) => {
+                close(&archive);
+                if canceled {
+                    control().send(&WorkerEvent::Canceled);
+                    return 0;
+                }
+                error("Selection prompt timed out", Some("prompt_timeout"));
+                return 5;
+            }
+        }
+    }
+
     let needed = plan.declared_bytes.max(args.budget);
     if !has_disk_space(&args.staging, needed) {
         close(&archive);
@@ -1070,6 +1134,7 @@ pub fn run(raw_args: &[OsString]) -> i32 {
         return 0;
     }
 
+    let outcome_damaged = outcome.damaged.clone();
     let mut delivered = outcome.delivered;
     let mut completed = outcome.completed_bytes;
     let mut unsafe_items = plan.unsafe_items + outcome.unsafe_count;
@@ -1121,6 +1186,18 @@ pub fn run(raw_args: &[OsString]) -> i32 {
     let mut total_items = count;
 
     let mut inner_passwords: Vec<Arc<ArchivePassword>> = Vec::new();
+    // Damaged data: the files decoded so far, kept for the user to take (items, root, damaged).
+    let mut salvage: Option<(Vec<DeliveredItem>, String, Vec<String>)> = None;
+    if hard_failure && is_salvageable_reason(&reason) && !control().canceled() {
+        match streamed_inner.take() {
+            Some(inner) if inner.salvage => salvage = Some((inner.items, inner.delivery_root, inner.damaged)),
+            Some(_) => {}
+            None if !needs_inner && delivered.iter().any(|i| !i.is_dir) => {
+                salvage = Some((delivered.clone(), String::new(), outcome_damaged.clone()));
+            }
+            None => {}
+        }
+    }
     if !hard_failure && needs_inner {
         let inner = match streamed_inner.take() {
             Some(inner) => Some((inner, None)),
@@ -1153,6 +1230,9 @@ pub fn run(raw_args: &[OsString]) -> i32 {
                 }
                 InnerKind::Failed => {
                     hard_failure = true;
+                    if inner.salvage {
+                        salvage = Some((inner.items.clone(), inner.delivery_root.clone(), inner.damaged.clone()));
+                    }
                     reason = if inner.reason.is_empty() { "corrupted_archive".into() } else { inner.reason };
                     phase = Phase::Inner;
                     limit = inner.limit;
@@ -1231,14 +1311,25 @@ pub fn run(raw_args: &[OsString]) -> i32 {
 
     delivered.extend(kept);
 
+    let mut salvageable = 0u32;
+    let mut damaged = Vec::new();
+    let mut damaged_count = 0u32;
     if hard_failure {
         if needs_inner {
             let _ = std::fs::remove_dir_all(&outer_root);
         }
         delivered.clear();
+        if let Some((items, root, bad)) = salvage.take() {
+            if write_manifest(&args.manifest, &root, &items) {
+                salvageable = items.iter().filter(|i| !i.is_dir).count() as u32;
+                damaged_count = bad.len() as u32;
+                damaged = bad.into_iter().take(5).collect();
+                delivery_root = root;
+            }
+        }
     }
 
-    let manifest_ok = !hard_failure && write_manifest(&args.manifest, &delivery_root, &delivered);
+    let manifest_ok = if hard_failure { salvageable > 0 } else { write_manifest(&args.manifest, &delivery_root, &delivered) };
     if !hard_failure && !manifest_ok {
         hard_failure = true;
         reason = "manifest_write_failed".into();
@@ -1282,6 +1373,10 @@ pub fn run(raw_args: &[OsString]) -> i32 {
         manifest_ok,
         opened_volumes,
         volume_identities,
+        salvageable,
+        damaged,
+        damaged_count,
+        selected_only,
     })));
     status.exit_code()
 }

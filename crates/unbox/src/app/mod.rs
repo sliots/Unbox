@@ -13,7 +13,7 @@ pub use headless::extract_cli;
 use effects::{Taskbar, TaskbarState};
 use plan::ExtractionPlan;
 use queue::Job;
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -125,8 +125,14 @@ enum RetryPrep {
     Fail(Option<String>),
 }
 
+/// What a damaged archive still yielded: kept in staging until the user decides.
+struct Salvage {
+    report: Box<FinishedReport>,
+    manifest: Manifest,
+}
+
 enum FinalOutcome {
-    Failed { detail: String, keep_staging: bool, relocatable: bool },
+    Failed { detail: String, keep_staging: bool, relocatable: bool, salvage: Option<Box<Salvage>> },
     Delivered { final_dir: String, notes: String, partial: bool, recycle: Option<recycle::RecycleResult>, spread: Vec<String> },
 }
 
@@ -164,6 +170,7 @@ enum PromptCtx {
     InvalidNames,
     Encoding(Vec<u32>),
     RecycleNotice,
+    Preview,
     Budget { phase: Phase, limit: u64, intermediate: u64, minimum: u64, report: Box<FinishedReport> },
 }
 
@@ -215,6 +222,10 @@ struct Controller {
     eta: EtaEstimator,
     graph: SpeedGraph,
     prompt: PromptCtx,
+    /// A damaged archive's decoded part, waiting for "保留已解出的文件".
+    salvage: Option<Box<Salvage>>,
+    /// The entries listed for picking, with the model shown.
+    preview: Option<(unbox_core::preview::Preview, Rc<VecModel<PreviewRow>>)>,
 }
 
 impl Controller {
@@ -295,6 +306,30 @@ impl Controller {
 
     // ----- lifecycle -----
 
+    /// Show the waiting archives (and refresh the "2/5" counter of the running task).
+    fn refresh_queue(&self) {
+        let names: Vec<SharedString> = self.queue.iter().map(job_label).collect();
+        self.ui().set_queue_names(ModelRc::new(VecModel::from(names)));
+        if !self.finished_handled && !self.error_shown && !self.completed {
+            self.show_path_info(self.total_items);
+        }
+    }
+
+    fn queue_remove(&mut self, index: i32) {
+        if index >= 0 && self.queue.remove(index as usize).is_some() {
+            self.refresh_queue();
+        }
+    }
+
+    fn queue_first(&mut self, index: i32) {
+        if index > 0 {
+            if let Some(job) = self.queue.remove(index as usize) {
+                self.queue.push_front(job);
+                self.refresh_queue();
+            }
+        }
+    }
+
     /// "（2/5）" while several archives are queued, else empty.
     fn queue_prefix(&self) -> String {
         let total = self.done + 1 + self.queue.len() as u32;
@@ -354,7 +389,14 @@ impl Controller {
         self.manifest_path = new_manifest_path(&plan);
 
         self.generation += 1;
-        let result = spawn_worker_process(&plan, &self.manifest_path, self.settings.archive_code_page, self.attempt, self.generation);
+        let result = spawn_worker_process(
+            &plan,
+            &self.manifest_path,
+            self.settings.archive_code_page,
+            self.attempt,
+            self.generation,
+            self.job.preview,
+        );
 
         match result {
             Ok((worker, job, stdout, stderr)) => {
@@ -423,10 +465,7 @@ impl Controller {
                     return false;
                 }
                 self.queue.push_back(job);
-                // Refresh the "2/5" counter of the running task.
-                if !self.finished_handled && !self.error_shown && !self.completed {
-                    self.show_path_info(self.total_items);
-                }
+                self.refresh_queue();
                 true
             }),
         }
@@ -456,6 +495,7 @@ impl Controller {
             }
             WorkerEvent::InvalidCharsFound { items } => self.ask_invalid_names(items),
             WorkerEvent::EncodingOptions { options } => self.ask_encoding(options),
+            WorkerEvent::Listing { items } => self.ask_selection(items),
             WorkerEvent::PasswordRequest { retry, failures, maybe_damaged, inner } => {
                 self.prompt = PromptCtx::Password { inner };
                 let ui = self.ui();
@@ -716,6 +756,30 @@ impl Controller {
         self.show_prompt(PromptKind::Encoding, "选择文件名编码", "应用并继续");
     }
 
+    fn ask_selection(&mut self, items: Vec<ListItem>) {
+        let preview = unbox_core::preview::Preview::new(items);
+        let model = Rc::new(VecModel::from(preview.rows().into_iter().map(preview_row).collect::<Vec<_>>()));
+        let ui = self.ui();
+        ui.set_preview_rows(ModelRc::from(model.clone()));
+        self.prompt = PromptCtx::Preview;
+        self.show_prompt(PromptKind::Preview, "选择要解压的文件", "解压所选");
+        ui.set_prompt_detail(preview.summary().into());
+        self.preview = Some((preview, model));
+    }
+
+    fn preview_changed(&mut self, change: impl FnOnce(&mut unbox_core::preview::Preview)) {
+        let ui = self.ui();
+        let Some((preview, model)) = self.preview.as_mut() else { return };
+        change(preview);
+        for (i, row) in preview.rows().into_iter().map(preview_row).enumerate() {
+            if model.row_data(i).as_ref() != Some(&row) {
+                model.set_row_data(i, row);
+            }
+        }
+        ui.set_prompt_detail(preview.summary().into());
+        ui.set_prompt_error(SharedString::default());
+    }
+
     fn prompt_accepted(&mut self) {
         let ui = self.ui();
         match std::mem::replace(&mut self.prompt, PromptCtx::None) {
@@ -741,6 +805,17 @@ impl Controller {
                     });
                 }
                 self.send(WorkerCommand::EncodingResponse { cp });
+            }
+            PromptCtx::Preview => {
+                let indices = self.preview.as_ref().map(|(p, _)| p.selection()).unwrap_or_default();
+                if indices.is_empty() {
+                    ui.set_prompt_error("请至少选择一个文件。".into());
+                    self.prompt = PromptCtx::Preview;
+                    return;
+                }
+                self.preview = None;
+                self.send(WorkerCommand::Selection { indices });
+                self.set_status("正在解压所选文件…");
             }
             PromptCtx::RecycleNotice => {
                 ui.set_recycle_checked(true);
@@ -821,8 +896,13 @@ impl Controller {
         self.attention();
     }
 
-    fn fail_without_commit(&mut self, detail: &str, keep_staging: bool, relocatable: bool) {
+    fn fail_without_commit(&mut self, detail: &str, keep_staging: bool, relocatable: bool, salvage: Option<Box<Salvage>>) {
         let ui = self.ui();
+        ui.set_salvage_label(match &salvage {
+            Some(_) => "保留已解出的文件".into(),
+            None => SharedString::default(),
+        });
+        self.salvage = salvage;
         ui.set_state(TaskState::Failed);
         ui.set_indeterminate(false);
         ui.set_finished(true);
@@ -941,7 +1021,7 @@ impl Controller {
 
     fn finalize(&mut self, report: Box<FinishedReport>, budget_detail: Option<String>) {
         let Some(worker) = self.worker.clone() else {
-            self.fail_without_commit("工作进程已不可用，已保留源包。", true, false);
+            self.fail_without_commit("工作进程已不可用，已保留源包。", true, false, None);
             self.completed = true;
             return;
         };
@@ -967,7 +1047,9 @@ impl Controller {
         self.completed = true;
         let ui = self.ui();
         match outcome {
-            FinalOutcome::Failed { detail, keep_staging, relocatable } => self.fail_without_commit(&detail, keep_staging, relocatable),
+            FinalOutcome::Failed { detail, keep_staging, relocatable, salvage } => {
+                self.fail_without_commit(&detail, keep_staging, relocatable, salvage)
+            }
             FinalOutcome::Delivered { final_dir, notes, partial, recycle, spread } => {
                 if let Some(plan) = self.plan.as_mut() {
                     plan.final_dir = final_dir;
@@ -1057,7 +1139,9 @@ impl Controller {
     /// the next queued archive, or leave.
     fn task_done(&mut self) {
         self.done += 1;
-        match self.queue.pop_front() {
+        let next = self.queue.pop_front();
+        self.refresh_queue();
+        match next {
             Some(job) => self.begin(job),
             None => {
                 self.accepting = false;
@@ -1069,6 +1153,7 @@ impl Controller {
     /// Close button in the title bar (or Alt+F4): stop this task and drop the queue.
     fn quit_all(&mut self) {
         self.queue.clear();
+        self.refresh_queue();
         self.request_close();
     }
 
@@ -1102,8 +1187,11 @@ impl Controller {
         self.eta.reset();
         self.graph = SpeedGraph::default();
         self.prompt = PromptCtx::None;
+        self.salvage = None;
+        self.preview = None;
         self.wants_attention = false;
         let ui = self.ui();
+        ui.set_salvage_label(SharedString::default());
         ui.set_prompt(PromptKind::None);
         ui.set_state(TaskState::Running);
         ui.set_finished(false);
@@ -1133,7 +1221,31 @@ impl Controller {
         }
     }
 
+    /// Take what the damaged archive yielded (the user chose to).
+    fn keep_salvage(&mut self) {
+        let (Some(salvage), Some(plan)) = (self.salvage.take(), self.plan.clone()) else { return };
+        self.completed = false;
+        let ui = self.ui();
+        ui.set_salvage_label(SharedString::default());
+        ui.set_finished(false);
+        ui.set_can_copy_details(false);
+        ui.set_state(TaskState::Verifying);
+        self.set_status("正在保留已解出的文件…");
+        let generation = self.generation;
+        std::thread::spawn(move || {
+            let status: Box<dyn Fn(String) + Send + Sync> = Box::new(move |text| post(Msg::Status(generation, text)));
+            let outcome = deliver_salvage(plan, *salvage, Some(status));
+            post(Msg::Finalized(generation, outcome));
+        });
+    }
+
     fn request_close(&mut self) {
+        if self.salvage.take().is_some() {
+            // Declined: the decoded part goes with the staging directory.
+            if let Some(plan) = &self.plan {
+                plan.cleanup_staging();
+            }
+        }
         if self.finished_handled && !self.completed {
             self.close_requested = true;
             return;
@@ -1173,6 +1285,7 @@ fn spawn_worker_process(
     code_page: u32,
     attempt: Attempt,
     generation: u64,
+    preview: bool,
 ) -> std::io::Result<Spawned> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
@@ -1186,6 +1299,9 @@ fn spawn_worker_process(
     }
     if let Some(limit) = attempt.inner_limit {
         command.arg("--max-inner-output-bytes").arg(limit.to_string());
+    }
+    if preview {
+        command.arg("--preview");
     }
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -1201,6 +1317,29 @@ fn spawn_worker_process(
     let worker = WorkerHandle { generation, child: Arc::new(Mutex::new(child)), stdin: Arc::new(Mutex::new(stdin)) };
     worker.send(&WorkerCommand::Start);
     Ok((worker, job, stdout, stderr))
+}
+
+fn preview_row(view: unbox_core::preview::RowView) -> PreviewRow {
+    PreviewRow {
+        name: view.name.into(),
+        detail: view.detail.into(),
+        depth: view.depth as i32,
+        checked: view.checked,
+        mixed: view.mixed,
+        is_dir: view.is_dir,
+    }
+}
+
+/// How a waiting job is listed: the archive's file name, and where it goes when that
+/// is not the usual folder.
+fn job_label(job: &Job) -> SharedString {
+    let name = job.archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match (&job.to, job.here) {
+        (Some(to), _) => format!("{name} → {}", to.display()).into(),
+        (None, true) => format!("{name}（解压到当前文件夹）").into(),
+        (None, false) if job.preview => format!("{name}（先选择文件）").into(),
+        (None, false) => name.into(),
+    }
 }
 
 fn new_manifest_path(plan: &ExtractionPlan) -> String {
@@ -1308,13 +1447,33 @@ fn finalize(request: FinalizeRequest) -> FinalOutcome {
             None => describe_failure(&report.error_reason, code, status_text),
         };
         let relocatable = report.error_reason == "insufficient_disk_space";
-        return FinalOutcome::Failed { detail, keep_staging: exit.is_none(), relocatable };
+        // A damaged archive whose decoded part was kept: the user may still take it.
+        let salvage = (exit == Some(report.status.exit_code())
+            && report.status == FinishStatus::Failed
+            && report.salvageable > 0
+            && report.manifest_ok
+            && unbox_core::eq_ignore_case(&report.manifest, &manifest_path))
+        .then(|| std::fs::read_to_string(&manifest_path).ok().and_then(|t| Manifest::parse(&t).ok()))
+        .flatten()
+        .filter(|m| m.delivery_root == report.delivery_root)
+        .map(|manifest| Box::new(Salvage { report: report.clone(), manifest }));
+        let detail = match &salvage {
+            Some(s) => format!(
+                "{}。已解出的 {} 个文件可以保留（其中 {} 个数据有误），源压缩包已保留。",
+                detail.trim_end_matches("，已放弃交付，源压缩包已保留。").trim_end_matches("，源压缩包已保留。"),
+                s.report.salvageable,
+                s.report.damaged_count
+            ),
+            None => detail,
+        };
+        return FinalOutcome::Failed { detail, keep_staging: exit.is_none() || salvage.is_some(), relocatable, salvage };
     }
     if !unbox_core::eq_ignore_case(&report.manifest, &manifest_path) {
         return FinalOutcome::Failed {
             detail: "工作进程返回的交付清单路径与本次任务不符，已保留源包。".into(),
             keep_staging: true,
             relocatable: false,
+            salvage: None,
         };
     }
 
@@ -1326,6 +1485,7 @@ fn finalize(request: FinalizeRequest) -> FinalOutcome {
                 detail: "完成处理异常，已保留源包和可用的暂存内容：交付清单与完成消息的交付根不一致".into(),
                 keep_staging: true,
                 relocatable: false,
+                salvage: None,
             }
         }
         Err(e) => {
@@ -1333,14 +1493,49 @@ fn finalize(request: FinalizeRequest) -> FinalOutcome {
                 detail: format!("完成处理异常，已保留源包和可用的暂存内容：{e}"),
                 keep_staging: true,
                 relocatable: false,
+                salvage: None,
             }
         }
     };
+    // Only some entries were picked: the rest still lives only in the archive.
+    deliver(plan, &report, manifest, recycle && !partial && !report.selected_only, partial, status)
+}
+
+/// Keep what a damaged archive yielded: delivered like a partial result, never recycled.
+fn deliver_salvage(plan: ExtractionPlan, salvage: Salvage, status: Option<Box<dyn Fn(String) + Send + Sync>>) -> FinalOutcome {
+    let Salvage { report, manifest } = salvage;
+    let outcome = deliver(plan, &report, manifest, false, true, status);
+    match outcome {
+        FinalOutcome::Delivered { final_dir, notes, recycle, spread, .. } => {
+            let mut notes = format!("压缩包已损坏，已保留能解出的部分：{notes}");
+            if report.damaged_count > 0 {
+                let more = if report.damaged_count as usize > report.damaged.len() { " 等" } else { "" };
+                notes.push_str(&format!(
+                    "；{} 个文件数据有误（{}{more}），可能无法正常打开",
+                    report.damaged_count,
+                    report.damaged.join("、")
+                ));
+            }
+            FinalOutcome::Delivered { final_dir, notes, partial: true, recycle, spread }
+        }
+        failed => failed,
+    }
+}
+
+/// Verify, commit and describe a delivery whose manifest was accepted.
+fn deliver(
+    plan: ExtractionPlan,
+    report: &FinishedReport,
+    manifest: Manifest,
+    recycle: bool,
+    partial: bool,
+    status: Option<Box<dyn Fn(String) + Send + Sync>>,
+) -> FinalOutcome {
     let result = complete::complete(complete::CompletionRequest {
         plan,
         delivery_root: report.delivery_root.clone(),
         manifest,
-        recycle: recycle && !partial,
+        recycle,
         volumes: ordered_volumes(&report.volume_identities, &report.opened_volumes),
         status,
     });
@@ -1349,7 +1544,7 @@ fn finalize(request: FinalizeRequest) -> FinalOutcome {
         if !result.kept_staging.is_empty() {
             detail.push_str(&format!("\n暂存目录已保留以便恢复：{}", result.kept_staging));
         }
-        return FinalOutcome::Failed { keep_staging: !result.kept_staging.is_empty(), detail, relocatable: false };
+        return FinalOutcome::Failed { keep_staging: !result.kept_staging.is_empty(), detail, relocatable: false, salvage: None };
     }
 
     let mut notes = result.summary;
@@ -1391,13 +1586,16 @@ fn pick_archive() -> Option<PathBuf> {
     dialog.add_filter("所有文件", &["*"]).pick_file()
 }
 
-/// `unbox [--here] [--to <folder>] [archive]`.
+/// `unbox [--here] [--preview] [--to <folder>] [archive]`.
 fn parse_job(args: &[std::ffi::OsString]) -> Option<Job> {
-    let mut job = Job { archive: PathBuf::new(), here: false, to: None };
+    // Holding Shift while opening an archive lists its entries first.
+    let shift = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) } < 0; // VK_SHIFT
+    let mut job = Job { archive: PathBuf::new(), here: false, to: None, preview: shift };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
             Some("--here") => job.here = true,
+            Some("--preview") => job.preview = true,
             Some("--to") => job.to = iter.next().map(PathBuf::from),
             _ if job.archive.as_os_str().is_empty() => job.archive = PathBuf::from(arg),
             _ => {}
@@ -1500,6 +1698,8 @@ fn run_window(job: Job, accepting: bool) -> i32 {
         eta: EtaEstimator::default(),
         graph: SpeedGraph::default(),
         prompt: PromptCtx::None,
+        salvage: None,
+        preview: None,
         shown: false,
         last_taskbar: (TaskbarState::None, 0.0),
         wants_attention: false,
@@ -1512,6 +1712,11 @@ fn run_window(job: Job, accepting: bool) -> i32 {
     ui.on_quit_clicked(|| with_controller(|c| c.quit_all()));
     ui.on_copy_details(|| with_controller(|c| c.copy_details()));
     ui.on_relocate(|| with_controller(|c| c.relocate()));
+    ui.on_salvage(|| with_controller(|c| c.keep_salvage()));
+    ui.on_queue_remove(|index| with_controller(|c| c.queue_remove(index)));
+    ui.on_preview_toggle(|row| with_controller(|c| c.preview_changed(|p| p.toggle(row.max(0) as usize))));
+    ui.on_preview_all(|value| with_controller(|c| c.preview_changed(|p| p.set_all(value))));
+    ui.on_queue_first(|index| with_controller(|c| c.queue_first(index)));
     ui.on_minimize_clicked(|| {
         with_controller(|c| {
             if let Some(hwnd) = c.hwnd {

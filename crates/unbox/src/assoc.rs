@@ -338,15 +338,17 @@ pub fn open_default_apps_settings() {
 const HELP: &str = "Unbox — 双击即解压
 
 用法:
-  unbox [--here] [--to <文件夹>] [压缩包]
+  unbox [--here] [--preview] [--to <文件夹>] [压缩包]
                            打开进度窗口并解压（无参数时弹出文件选择框）；
                            --here 直接解压到当前文件夹，--to 解压到指定文件夹；
+                           --preview（或按住 Shift 打开）先列出内容，只解压勾选的文件；
                            同时打开多个压缩包时在同一个窗口里依次解压
   unbox register [--no-settings]
                            为当前用户登记文件关联，并打开“默认应用”设置
   unbox unregister         移除当前用户的 Unbox 文件关联
   unbox status             查看关联状态
   unbox extract <压缩包> [--password <密码>] [--skip-invalid] [--cp <代码页>] [--recycle] [--here] [--to <文件夹>]
+                           [--salvage] [--only <文字>]
                            无窗口解压，成功时输出目标目录（退出码 0 成功 / 2 部分完成 / 1 失败）
   unbox settings [toggle|on|off <名称>]
                            查看或切换设置（右键菜单“Unbox 设置”里也能切换）：

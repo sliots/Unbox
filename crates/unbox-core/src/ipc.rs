@@ -57,6 +57,10 @@ pub enum WorkerEvent {
     EncodingOptions {
         options: Vec<EncodingOption>,
     },
+    /// The entries that would be extracted, for the user to pick from (`Selection`).
+    Listing {
+        items: Vec<ListItem>,
+    },
     PausedAck,
     ResumedAck,
     Canceled,
@@ -91,6 +95,10 @@ pub enum WorkerCommand {
     EncodingResponse {
         cp: u32,
     },
+    /// The entries (indices from `Listing`) to extract.
+    Selection {
+        indices: Vec<u32>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -113,6 +121,15 @@ pub struct InvalidItem {
     pub index: u32,
     pub raw: String,
     pub sanitized: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListItem {
+    pub index: u32,
+    /// Relative path as it will be written (`\` separated).
+    pub path: String,
+    pub size: u64,
+    pub is_dir: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -167,6 +184,24 @@ pub struct FinishedReport {
     pub manifest_ok: bool,
     pub opened_volumes: Vec<String>,
     pub volume_identities: Vec<VolumeIdentity>,
+    /// A failed (damaged) archive whose decoded part was kept in staging with a
+    /// manifest: the number of files the user may still take.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub salvageable: u32,
+    /// Files among them whose data did not decode cleanly (at most a few names).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damaged: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub damaged_count: u32,
+    /// The user picked a subset of the entries: the archive is never recycled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub selected_only: bool,
+}
+
+/// Failures that come from the archive's data (not from the disk or the user): the
+/// files decoded so far are worth keeping.
+pub fn is_salvageable_reason(reason: &str) -> bool {
+    matches!(reason, "crc_error" | "data_error" | "password_or_data_error" | "corrupted_inner_archive")
 }
 
 /// Object identity of one source volume: volume serial, 128-bit file id, size and

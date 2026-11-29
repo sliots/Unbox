@@ -212,6 +212,21 @@ Check 'extract here spreads the content into the folder' {
     Assert-NoLeftovers $dir
 }
 
+Check 'pick entries: only the selected files, the source is never recycled' {
+    $dir = Join-Path $work 'only'
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $archive = Join-Path $dir 'pick.zip'
+    Copy-Item -LiteralPath $zip -Destination $archive
+    $r = Invoke-Unbox @('extract', $archive, '--only', 'data.bin', '--recycle')
+    Assert ($r.Code -eq 0) "exit $($r.Code): $($r.Err)"
+    $out = Join-Path $dir 'pick'
+    Assert (Test-Path -LiteralPath (Join-Path $out '中文目录\深层\data.bin')) "unexpected layout: $(Get-ChildItem -Recurse -Name $dir | Out-String)"
+    Assert (-not (Test-Path -LiteralPath (Join-Path $out 'root.txt'))) 'unselected file extracted'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $out '中文目录\说明.txt'))) 'unselected file extracted'
+    Assert (Test-Path -LiteralPath $archive) 'source archive was recycled after a partial pick'
+    Assert-NoLeftovers $dir
+}
+
 Check 'extract into another folder' {
     $dir = Join-Path $work 'to'
     $dest = Join-Path $work 'to-dest'
@@ -346,6 +361,37 @@ if (Test-Path -LiteralPath $sevenZip) {
         $r = Invoke-Unbox @('extract', $archive)
         Assert ($r.Code -eq 0) "exit $($r.Code): $($r.Err)"
         Assert (Test-Path -LiteralPath (Join-Path $dir 'carrier\vault.7z')) "unexpected layout: $(Get-ChildItem -Recurse -Name $dir | Out-String)"
+        Assert-NoLeftovers $dir
+    }
+
+    Check 'damaged archive: decoded files can be kept with --salvage' {
+        $dir = Join-Path $work 'salvage'
+        $parts = Join-Path $work 'salvage-src'
+        New-Item -ItemType Directory -Path $dir, $parts | Out-Null
+        Set-Content -LiteralPath (Join-Path $parts 'a.txt') -Value 'first'
+        $blob = [byte[]]::new(256KB); [Random]::new(3).NextBytes($blob)
+        [IO.File]::WriteAllBytes((Join-Path $parts 'b.bin'), $blob)
+        Set-Content -LiteralPath (Join-Path $parts 'c.txt') -Value 'last'
+        $archive = Join-Path $dir 'broken.zip'
+        Push-Location $parts
+        & $sevenZip a -bso0 -bsp0 -tzip -mx=0 $archive a.txt b.bin c.txt | Out-Null
+        Pop-Location
+        $bytes = [IO.File]::ReadAllBytes($archive)
+        $middle = [int]($bytes.Length / 2)
+        $bytes[$middle] = $bytes[$middle] -bxor 0xFF
+        [IO.File]::WriteAllBytes($archive, $bytes)
+
+        $r = Invoke-Unbox @('extract', $archive)
+        Assert ($r.Code -eq 1) "exit $($r.Code): $($r.Out)"
+        Assert (-not (Test-Path -LiteralPath (Join-Path $dir 'broken'))) 'output delivered without --salvage'
+        Assert-NoLeftovers $dir
+
+        $r = Invoke-Unbox @('extract', $archive, '--salvage')
+        Assert ($r.Code -eq 2) "exit $($r.Code): $($r.Out) $($r.Err)"
+        Assert ((Get-Content -LiteralPath (Join-Path $dir 'broken\a.txt') -Raw).Trim() -eq 'first') "a.txt: $($r.Err)"
+        Assert ((Get-Content -LiteralPath (Join-Path $dir 'broken\c.txt') -Raw).Trim() -eq 'last') "c.txt: $($r.Err)"
+        Assert ($r.Err -match 'b\.bin') "damaged file not named: $($r.Err)"
+        Assert (Test-Path -LiteralPath $archive) 'source archive was removed'
         Assert-NoLeftovers $dir
     }
 

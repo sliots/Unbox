@@ -4,7 +4,7 @@
 use super::*;
 
 const USAGE: &str =
-    "用法: unbox extract <压缩包> [--password <密码>] [--skip-invalid] [--cp <代码页>] [--recycle] [--here] [--to <文件夹>]";
+    "用法: unbox extract <压缩包> [--password <密码>] [--skip-invalid] [--cp <代码页>] [--recycle] [--here] [--to <文件夹>] [--salvage] [--only <文字>]";
 
 struct Options {
     archive: Option<PathBuf>,
@@ -14,10 +14,24 @@ struct Options {
     recycle: bool,
     here: bool,
     to: Option<PathBuf>,
+    /// Keep what a damaged archive still yields (exit code 2).
+    salvage: bool,
+    /// Extract only the entries whose path contains this text (case-insensitive).
+    only: Option<String>,
 }
 
 fn parse(args: &[std::ffi::OsString]) -> Result<Options, String> {
-    let mut options = Options { archive: None, password: None, skip_invalid: false, code_page: 0, recycle: false, here: false, to: None };
+    let mut options = Options {
+        archive: None,
+        password: None,
+        skip_invalid: false,
+        code_page: 0,
+        recycle: false,
+        here: false,
+        to: None,
+        salvage: false,
+        only: None,
+    };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
@@ -28,6 +42,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<Options, String> {
             Some("--skip-invalid") => options.skip_invalid = true,
             Some("--recycle") => options.recycle = true,
             Some("--here") => options.here = true,
+            Some("--salvage") => options.salvage = true,
+            Some("--only") => options.only = Some(iter.next().ok_or(USAGE)?.to_string_lossy().to_lowercase()),
             Some("--to") => options.to = Some(PathBuf::from(iter.next().ok_or(USAGE)?)),
             _ if options.archive.is_none() => options.archive = Some(PathBuf::from(arg)),
             _ => return Err(USAGE.into()),
@@ -56,14 +72,15 @@ pub fn extract_cli(args: &[std::ffi::OsString]) -> i32 {
         return 1;
     }
     let manifest = new_manifest_path(&plan);
-    let (worker, _job, stdout, stderr) = match spawn_worker_process(&plan, &manifest, options.code_page, Attempt::default(), 1) {
-        Ok(spawned) => spawned,
-        Err(e) => {
-            plan.cleanup_staging();
-            eprintln!("无法启动解压工作进程：{e}");
-            return 1;
-        }
-    };
+    let (worker, _job, stdout, stderr) =
+        match spawn_worker_process(&plan, &manifest, options.code_page, Attempt::default(), 1, options.only.is_some()) {
+            Ok(spawned) => spawned,
+            Err(e) => {
+                plan.cleanup_staging();
+                eprintln!("无法启动解压工作进程：{e}");
+                return 1;
+            }
+        };
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink());
     });
@@ -87,6 +104,28 @@ pub fn extract_cli(args: &[std::ffi::OsString]) -> i32 {
                     if options.skip_invalid { "跳过" } else { "批量重命名" }
                 );
                 worker.send(&WorkerCommand::InvalidCharsResponse { action });
+            }
+            WorkerEvent::Listing { items } => {
+                let only = options.only.as_deref().unwrap_or_default();
+                let picked: Vec<u32> =
+                    items.iter().filter(|i| !i.is_dir && i.path.to_lowercase().contains(only)).map(|i| i.index).collect();
+                // Folders holding a picked file come along (the same rule as the window).
+                let indices: Vec<u32> = items
+                    .iter()
+                    .filter(|i| {
+                        picked.contains(&i.index)
+                            || i.is_dir
+                                && items.iter().any(|f| {
+                                    picked.contains(&f.index) && f.path.to_lowercase().starts_with(&format!("{}\\", i.path.to_lowercase()))
+                                })
+                    })
+                    .map(|i| i.index)
+                    .collect();
+                if picked.is_empty() {
+                    return fail("没有路径包含 --only 文字的文件");
+                }
+                eprintln!("只解压 {} 个文件。", picked.len());
+                worker.send(&WorkerCommand::Selection { indices });
             }
             WorkerEvent::EncodingOptions { options: choices } => {
                 let cp = choices.first().map(|o| o.cp).unwrap_or(0);
@@ -125,9 +164,16 @@ pub fn extract_cli(args: &[std::ffi::OsString]) -> i32 {
                     status: None,
                 });
                 remove_manifest(&manifest);
+                let outcome = match outcome {
+                    FinalOutcome::Failed { detail, salvage: Some(salvage), .. } if options.salvage => {
+                        eprintln!("{detail}");
+                        deliver_salvage(plan.clone(), *salvage, None)
+                    }
+                    other => other,
+                };
                 return match outcome {
-                    FinalOutcome::Failed { detail, keep_staging, .. } => {
-                        if !keep_staging {
+                    FinalOutcome::Failed { detail, keep_staging, salvage, .. } => {
+                        if !keep_staging || salvage.is_some() {
                             plan.cleanup_staging();
                         }
                         eprintln!("解压未完成：{detail}");

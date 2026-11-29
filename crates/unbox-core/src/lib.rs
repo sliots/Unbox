@@ -13,6 +13,7 @@ pub mod manifest;
 pub mod naming;
 pub mod passbook;
 pub mod password;
+pub mod preview;
 pub mod progress;
 pub mod raw_names;
 pub mod sanitize;

@@ -1,7 +1,18 @@
 // Unbox progress window — a 1:1 rebuild of the 1.x WPF window (Windows 11 copy dialog
 // style): custom 30 px title bar, 1 px frame, 16 px content margins, 12 px progress bar,
 // 92 px throughput graph and the same light/dark palette.
-import { ScrollView, Palette } from "std-widgets.slint";
+import { ScrollView, ListView, Palette } from "std-widgets.slint";
+
+// One row of the preview list (an entry of the archive, indented by depth).
+export struct PreviewRow {
+    name: string,
+    detail: string,
+    depth: int,
+    checked: bool,
+    // A folder with only some of its files selected.
+    mixed: bool,
+    is-dir: bool,
+}
 
 export struct EncodingChoice {
     label: string,
@@ -12,7 +23,7 @@ export struct EncodingChoice {
 export enum TaskState { running, paused, verifying, done, warning, failed }
 
 // Which prompt is shown in the window.
-export enum PromptKind { none, password, invalid-names, encoding, recycle-notice, budget }
+export enum PromptKind { none, password, invalid-names, encoding, recycle-notice, budget, preview }
 
 // Colours of the 1.x WPF window (ApplyWin11Theme).
 global Theme {
@@ -107,12 +118,19 @@ component PushButton inherits Rectangle {
 
 component CheckMark inherits Rectangle {
     in property <bool> checked;
+    in property <bool> mixed;
     width: 14px;
     height: 14px;
     border-radius: 3px;
     border-width: root.checked ? 0px : 1px;
-    border-color: Theme.subtext;
+    border-color: root.mixed ? Theme.accent : Theme.subtext;
     background: root.checked ? Theme.accent : transparent;
+    if root.mixed && !root.checked: Rectangle {
+        width: 8px;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.accent;
+    }
     if root.checked: Path {
         width: 9px;
         height: 7px;
@@ -393,6 +411,11 @@ export component AppWindow inherits Window {
     in property <string> prompt-dismiss: "取消";
     in property <bool> can-copy-details;
     in property <bool> can-relocate;
+    // Archives waiting after the current one (the queue), and whether the list is open.
+    in property <[string]> queue-names;
+    in-out property <bool> queue-expanded;
+    // Non-empty when a damaged archive's decoded files can still be kept.
+    in property <string> salvage-label;
 
     callback pause-clicked();
     callback cancel-clicked();
@@ -404,6 +427,13 @@ export component AppWindow inherits Window {
     callback quit-clicked();
     callback copy-details();
     callback relocate();
+    callback salvage();
+    // ----- Preview (pick the entries to extract) -----
+    in property <[PreviewRow]> preview-rows;
+    callback preview-toggle(int);
+    callback preview-all(bool);
+    callback queue-remove(int);
+    callback queue-first(int);
     callback prompt-accepted();
     callback prompt-dismissed();
 
@@ -424,6 +454,7 @@ export component AppWindow inherits Window {
         : root.prompt == PromptKind.encoding ? encoding-sheet.preferred-height
         : root.prompt == PromptKind.recycle-notice ? recycle-sheet.preferred-height
         : root.prompt == PromptKind.budget ? budget-sheet.preferred-height
+        : root.prompt == PromptKind.preview ? preview-sheet.preferred-height
         : 0px;
     // A prompt replaces the main view, so it alone decides the height (an expanded
     // details view must not leave empty space below the prompt).
@@ -709,6 +740,11 @@ export component AppWindow inherits Window {
                     }
                     if root.finished: HorizontalLayout {
                         spacing: 8px;
+                        if root.salvage-label != "": PushButton {
+                            text: root.salvage-label;
+                            primary: true;
+                            clicked => { root.salvage(); }
+                        }
                         if root.can-relocate: PushButton {
                             text: "换个位置解压";
                             primary: true;
@@ -726,6 +762,101 @@ export component AppWindow inherits Window {
                         PushButton {
                             text: "关闭";
                             clicked => { root.close-clicked(); }
+                        }
+                    }
+                }
+
+                // F. The queue: archives waiting after this one; each can be moved to the
+                // front or dropped.
+                if root.queue-names.length > 0: VerticalLayout {
+                    padding-top: 6px;
+                    spacing: 4px;
+                    Rectangle {
+                        height: 20px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            VerticalLayout {
+                                alignment: center;
+                                Path {
+                                    width: 10px;
+                                    height: 8px;
+                                    viewbox-x: 0.4;
+                                    viewbox-y: 1.4;
+                                    viewbox-width: 9.2;
+                                    viewbox-height: 5.2;
+                                    commands: root.queue-expanded ? "M 1 6 L 5 2 L 9 6" : "M 1 2 L 5 6 L 9 2";
+                                    stroke: Theme.subtext;
+                                    stroke-width: 1.2px;
+                                    stroke-line-cap: round;
+                                    fill: transparent;
+                                }
+                            }
+                            Text {
+                                text: "接下来还有 " + root.queue-names.length + " 个";
+                                font-size: 12px;
+                                color: Theme.subtext;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.queue-expanded = !root.queue-expanded; }
+                        }
+                    }
+                    if root.queue-expanded: Rectangle {
+                        height: min(queue-list.preferred-height, 112px);
+                        background: Theme.card;
+                        border-color: Theme.border;
+                        border-width: 1px;
+                        border-radius: 4px;
+                        ScrollView {
+                            queue-list := VerticalLayout {
+                                padding: 4px;
+                                padding-left: 8px;
+                                spacing: 0px;
+                                for name[i] in root.queue-names: HorizontalLayout {
+                                    height: 26px;
+                                    spacing: 2px;
+                                    Text {
+                                        text: (i + 1) + ". " + name;
+                                        font-size: 12px;
+                                        color: Theme.text;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    FlatIconButton {
+                                        tooltip: "下一个就解它";
+                                        enabled: i > 0;
+                                        clicked => { root.queue-first(i); }
+                                        Path {
+                                            width: 9px;
+                                            height: 9px;
+                                            viewbox-width: 10;
+                                            viewbox-height: 10;
+                                            commands: "M 5 9.5 L 5 1 M 1 4.5 L 5 0.8 L 9 4.5";
+                                            stroke: Theme.text;
+                                            stroke-width: 1.2px;
+                                            fill: transparent;
+                                        }
+                                    }
+                                    FlatIconButton {
+                                        tooltip: "移出队列";
+                                        clicked => { root.queue-remove(i); }
+                                        Path {
+                                            width: 8px;
+                                            height: 8px;
+                                            viewbox-width: 10;
+                                            viewbox-height: 10;
+                                            commands: "M 0.5 0.5 L 9.5 9.5 M 9.5 0.5 L 0.5 9.5";
+                                            stroke: Theme.text;
+                                            stroke-width: 1.2px;
+                                            fill: transparent;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -881,6 +1012,108 @@ export component AppWindow inherits Window {
                     wrap: word-wrap;
                 }
                 Rectangle { height: 16px; }
+            }
+
+            preview-sheet := PromptSheet {
+                width: root.content-width;
+                visible: root.prompt == PromptKind.preview;
+                submit: root.prompt-submit;
+                accepted => { root.prompt-accepted(); }
+                dismissed => { root.prompt-dismissed(); }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: root.prompt-detail;
+                        font-size: 12px;
+                        color: Theme.text;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: "全选";
+                        font-size: 12px;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.preview-all(true); }
+                        }
+                    }
+                    Text {
+                        text: "全不选";
+                        font-size: 12px;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.preview-all(false); }
+                        }
+                    }
+                }
+                Rectangle { height: 8px; }
+                Rectangle {
+                    height: 300px;
+                    background: Theme.card;
+                    border-color: Theme.border;
+                    border-width: 1px;
+                    border-radius: 4px;
+                    clip: true;
+                    ListView {
+                        for row[i] in root.preview-rows: Rectangle {
+                            height: 24px;
+                            background: touch.has-hover ? Theme.hover : transparent;
+                            HorizontalLayout {
+                                padding-left: 8px + row.depth * 16px;
+                                padding-right: 10px;
+                                spacing: 6px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    CheckMark { checked: row.checked; mixed: row.mixed; }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Path {
+                                        width: 14px;
+                                        height: 12px;
+                                        viewbox-width: 14;
+                                        viewbox-height: 12;
+                                        commands: row.is-dir
+                                            ? "M 0.6 1.6 L 5 1.6 L 6.4 3 L 13.4 3 L 13.4 11.4 L 0.6 11.4 Z"
+                                            : "M 2.6 0.6 L 8.4 0.6 L 11.4 3.6 L 11.4 11.4 L 2.6 11.4 Z M 8.4 0.6 L 8.4 3.6 L 11.4 3.6";
+                                        stroke: Theme.subtext;
+                                        stroke-width: 1px;
+                                        fill: row.is-dir ? Theme.paused.with-alpha(0.35) : transparent;
+                                    }
+                                }
+                                Text {
+                                    text: row.name;
+                                    font-size: 12px;
+                                    color: Theme.text;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: row.detail;
+                                    font-size: 11px;
+                                    color: Theme.subtext;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            touch := TouchArea {
+                                clicked => { root.preview-toggle(i); }
+                            }
+                        }
+                    }
+                }
+                Text {
+                    height: root.prompt-error == "" ? 0px : 22px;
+                    vertical-alignment: bottom;
+                    text: root.prompt-error;
+                    font-size: 12px;
+                    color: Theme.red;
+                }
             }
 
             budget-sheet := PromptSheet {
