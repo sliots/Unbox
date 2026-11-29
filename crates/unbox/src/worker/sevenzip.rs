@@ -187,6 +187,11 @@ pub unsafe trait IInArchive: IUnknown {
     pub unsafe fn GetArchivePropertyInfo(&self, index: u32, name: *mut *mut u16, prop_id: *mut u32, var_type: *mut u16) -> HRESULT;
 }
 
+#[interface("23170F69-40C1-278A-0000-000600610000")]
+pub unsafe trait IArchiveOpenSeq: IUnknown {
+    pub unsafe fn OpenSeq(&self, stream: *mut c_void) -> HRESULT;
+}
+
 pub mod prop {
     pub const PATH: u32 = 3;
     pub const NAME: u32 = 4;
@@ -335,7 +340,26 @@ impl SevenZip {
         (hr.is_ok() && !raw.is_null()).then(|| unsafe { IInArchive::from_raw(raw) })
     }
 
-    fn by_name(&self, name: &str) -> Option<&FormatInfo> {
+    /// A reader with the code page and the decoder thread count set. Each property is
+    /// set on its own: a handler rejects the whole call when it does not know one name.
+    pub fn create_configured_reader(&self, class_id: &GUID, code_page: u32) -> Option<IInArchive> {
+        let reader = self.create_reader(class_id)?;
+        if let Ok(props) = reader.cast::<IArchiveSetProperties>() {
+            let threads = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+            for (name, number) in [("cp", code_page), ("mt", threads)] {
+                let name = crate::win::wide(name);
+                let name_ptrs = [name.as_ptr()];
+                let mut value = PropVariant::default();
+                value.set_u32(number);
+                unsafe {
+                    let _ = props.SetProperties(name_ptrs.as_ptr(), &value, 1);
+                }
+            }
+        }
+        Some(reader)
+    }
+
+    pub fn by_name(&self, name: &str) -> Option<&FormatInfo> {
         self.formats.iter().find(|f| f.name.eq_ignore_ascii_case(name))
     }
 
@@ -364,16 +388,7 @@ impl SevenZip {
                 *stopped = true;
                 return None;
             }
-            let reader = self.create_reader(&format.class_id)?;
-            if let Ok(props) = reader.cast::<IArchiveSetProperties>() {
-                let names = [crate::win::wide("cp")];
-                let name_ptrs = [names[0].as_ptr()];
-                let mut value = PropVariant::default();
-                value.set_u32(code_page);
-                unsafe {
-                    let _ = props.SetProperties(name_ptrs.as_ptr(), &value, 1);
-                }
-            }
+            let reader = self.create_configured_reader(&format.class_id, code_page)?;
             let max_start: u64 = 1 << 20;
             let hr = unsafe { reader.Open(stream.as_raw(), &max_start, callback.as_raw()) };
             if hr != S_OK {

@@ -25,6 +25,8 @@ pub struct CompletionRequest {
     pub manifest: Manifest,
     pub recycle: bool,
     pub volumes: Vec<VolumeIdentity>,
+    /// Status lines for the long steps ("正在复核 45%").
+    pub status: Option<Box<dyn Fn(String) + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -149,7 +151,17 @@ fn open_root(root: &str, allow_write: bool) -> Result<(Handle, String), String> 
     }
 }
 
+/// Threads that read files back for the digest check and write zone streams.
+fn io_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4)
+}
+
 pub fn verify(root: &str, manifest: &Manifest, mode: VerifyMode) -> VerifyReport {
+    verify_with_progress(root, manifest, mode, &|_, _| {})
+}
+
+/// `progress(done, total)` reports digested bytes in digest mode.
+pub fn verify_with_progress(root: &str, manifest: &Manifest, mode: VerifyMode, progress: &(dyn Fn(u64, u64) + Sync)) -> VerifyReport {
     if !std::path::Path::new(root).is_dir() {
         return VerifyReport { problems: vec!["交付根目录不存在".into()], ..Default::default() };
     }
@@ -164,45 +176,120 @@ pub fn verify(root: &str, manifest: &Manifest, mode: VerifyMode) -> VerifyReport
             return tree.finish();
         }
     };
-    let tree = std::cell::RefCell::new(tree);
-    walk_verified_tree(
-        handle,
-        &physical,
-        mode != VerifyMode::StructureAndDigest,
-        &mut |rel| tree.borrow_mut().directory(rel),
-        &mut |_, rel, h| {
-            let length = file_from_handle(h).metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-            tree.borrow_mut().file(rel, length, mode, || crc_of(h));
-        },
-        &mut |message| tree.borrow_mut().problem(message),
-    );
-    tree.into_inner().finish()
+    let tree = std::sync::Mutex::new(tree);
+    if mode != VerifyMode::StructureAndDigest {
+        walk_verified_tree(
+            handle,
+            &physical,
+            true,
+            &mut |rel| tree.lock().unwrap().directory(rel),
+            &mut |_, rel, h| {
+                let length = file_from_handle(h).metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+                tree.lock().unwrap().file(rel, length, mode, || crc_of(h));
+            },
+            &mut |message| tree.lock().unwrap().problem(message),
+        );
+        return tree.into_inner().unwrap().finish();
+    }
+
+    // Digest: the walk pins each file (refusing writers) and hands a duplicate of its
+    // handle to reader threads, so several files are read back at once.
+    let total: u64 = manifest.items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum();
+    let done = std::sync::atomic::AtomicU64::new(0);
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<(String, u64, Handle)>(64);
+    let receiver = std::sync::Mutex::new(receiver);
+    std::thread::scope(|scope| {
+        for _ in 0..io_threads() {
+            scope.spawn(|| loop {
+                let job = receiver.lock().unwrap().recv();
+                let Ok((rel, length, file)) = job else { break };
+                let crc = crc_of(&file);
+                drop(file);
+                let now = done.fetch_add(length, std::sync::atomic::Ordering::AcqRel) + length;
+                progress(now, total);
+                tree.lock().unwrap().file(&rel, length, mode, || crc);
+            });
+        }
+        walk_verified_tree(
+            handle,
+            &physical,
+            false,
+            &mut |rel| tree.lock().unwrap().directory(rel),
+            &mut |_, rel, h| {
+                let length = file_from_handle(h).metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+                match crate::win::duplicate_handle(h) {
+                    Some(copy) => {
+                        let _ = sender.send((rel.to_string(), length, copy));
+                    }
+                    None => tree.lock().unwrap().file(rel, length, mode, || crc_of(h)),
+                }
+            },
+            &mut |message| tree.lock().unwrap().problem(message),
+        );
+        drop(sender);
+    });
+    tree.into_inner().unwrap().finish()
 }
 
 /// Copy the source's `Zone.Identifier` stream onto every delivered file while the
-/// tree is still private.
+/// tree is still private. The stream is opened relative to the pinned file handle, so
+/// the writes can run on several threads without ever following a swapped path.
 fn propagate_zone(source: &str, root: &str) -> usize {
     let Ok(zone) = std::fs::read(format!("{source}:Zone.Identifier")) else { return 0 };
     if zone.is_empty() {
         return 0;
     }
     let Ok((handle, physical)) = open_root(root, true) else { return 0 };
-    let mut marked = 0;
-    walk_verified_tree(
-        handle,
-        &physical,
-        true,
-        &mut |_| {},
-        &mut |full, _, _| {
-            // The file and its ancestors are still pinned while the stream is written.
-            if std::fs::write(format!("{full}:Zone.Identifier"), &zone).is_ok() {
-                marked += 1;
-            }
-        },
-        &mut |_| {},
-    );
-    marked
+    let marked = std::sync::atomic::AtomicUsize::new(0);
+    // `None` until the first file shows whether handle-relative streams work here.
+    let mut relative: Option<bool> = None;
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Handle>(64);
+    let receiver = std::sync::Mutex::new(receiver);
+    let zone = &zone;
+    std::thread::scope(|scope| {
+        for _ in 0..io_threads() {
+            scope.spawn(|| loop {
+                let job = receiver.lock().unwrap().recv();
+                let Ok(file) = job else { break };
+                if crate::win::fs::write_stream_of(&file, ZONE_STREAM, zone) {
+                    marked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+        walk_verified_tree(
+            handle,
+            &physical,
+            true,
+            &mut |_| {},
+            &mut |full, _, h| {
+                if relative.is_none() {
+                    let works = crate::win::fs::write_stream_of(h, ZONE_STREAM, zone);
+                    relative = Some(works);
+                    if works {
+                        marked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+                match (relative, crate::win::duplicate_handle(h)) {
+                    (Some(true), Some(copy)) => {
+                        let _ = sender.send(copy);
+                    }
+                    // The file and its ancestors are still pinned while the stream is written.
+                    _ => {
+                        if std::fs::write(format!("{full}:{ZONE_STREAM}"), zone).is_ok() {
+                            marked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            },
+            &mut |_| {},
+        );
+        drop(sender);
+    });
+    marked.into_inner()
 }
+
+const ZONE_STREAM: &str = "Zone.Identifier";
 
 fn is_truly_empty(plan: &ExtractionPlan, delivery_root: &str) -> bool {
     resolve_delivery_root(&plan.staging, delivery_root)
@@ -306,7 +393,17 @@ pub fn complete(mut request: CompletionRequest) -> CompletionResult {
         }
     }
     if request.recycle && !volumes.is_empty() {
-        let digest = verify(&plan.final_dir, &final_manifest, VerifyMode::StructureAndDigest);
+        let status = request.status.as_ref();
+        let last = std::sync::Mutex::new(std::time::Instant::now());
+        let progress = |done: u64, total: u64| {
+            let mut last = last.lock().unwrap();
+            if let (Some(status), true) = (status, last.elapsed().as_millis() >= 100) {
+                *last = std::time::Instant::now();
+                let percent = if total == 0 { 100 } else { (done as u128 * 100 / total as u128) as u64 };
+                status(format!("回收前复核 {percent}%"));
+            }
+        };
+        let digest = verify_with_progress(&plan.final_dir, &final_manifest, VerifyMode::StructureAndDigest, &progress);
         result.recycle = Some(if digest.ok() {
             recycle_volumes(&volumes)
         } else {

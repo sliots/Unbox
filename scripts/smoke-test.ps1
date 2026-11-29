@@ -102,6 +102,73 @@ Check 'tar.gz expands the inner tar' {
     Assert-NoLeftovers $dir
 }
 
+Check 'tar.gz is streamed: many files, ./ prefixes, recycle' {
+    $dir = Join-Path $work 'tgz-many'
+    $tree = Join-Path $work 'tgz-tree'
+    New-Item -ItemType Directory -Path (Join-Path $tree 'a\b'), $dir -Force | Out-Null
+    for ($i = 0; $i -lt 300; $i++) { Set-Content -LiteralPath (Join-Path $tree "a\b\f$i.txt") -Value "file $i" }
+    $big = [byte[]]::new(3MB); [Random]::new(7).NextBytes($big)
+    [IO.File]::WriteAllBytes((Join-Path $tree 'a\big.bin'), $big)
+    Copy-Item -LiteralPath (Join-Path $src '中文目录') -Destination $tree -Recurse
+    $archive = Join-Path $dir 'many.tgz'
+    tar -czf $archive -C $tree .
+    if ($LASTEXITCODE -ne 0) { throw 'tar failed' }
+    $r = Invoke-Unbox @('extract', $archive, '--recycle')
+    Assert ($r.Code -eq 0) "exit $($r.Code): $($r.Err)"
+    $out = Join-Path $dir 'many'
+    Assert ($r.Out -eq $out) "target was '$($r.Out)'"
+    Assert (@(Get-ChildItem -LiteralPath (Join-Path $out 'a\b') -File).Count -eq 300) "unexpected layout: $(Get-ChildItem -Recurse -Name $dir | Select-Object -First 20 | Out-String)"
+    Assert ((Get-FileHash (Join-Path $out 'a\big.bin')).Hash -eq (Get-FileHash (Join-Path $tree 'a\big.bin')).Hash) 'big file mismatch'
+    Assert ((Get-Content -LiteralPath (Join-Path $out '中文目录\说明.txt') -Raw).Trim() -eq 'hello unbox') 'unicode name mismatch'
+    Assert (-not (Test-Path -LiteralPath $archive)) "source archive was not recycled: $($r.Err)"
+    Assert-NoLeftovers $dir
+}
+
+Check 'tar.gz whose payload is not a tar is rejected' {
+    $dir = Join-Path $work 'tgz-fake'
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $gz = Join-Path $dir 'fake.tar.gz'
+    $outStream = [IO.File]::Create($gz)
+    $g = [IO.Compression.GZipStream]::new($outStream, [IO.Compression.CompressionLevel]::Optimal)
+    $text = [Text.Encoding]::ASCII.GetBytes(('not a tar archive ' * 100))
+    $g.Write($text, 0, $text.Length); $g.Dispose()
+    $r = Invoke-Unbox @('extract', $gz)
+    Assert ($r.Code -eq 1) "exit $($r.Code): $($r.Out)"
+    Assert (-not (Test-Path -LiteralPath (Join-Path $dir 'fake'))) 'output delivered'
+    Assert-NoLeftovers $dir
+}
+
+Check 'damaged tar.gz is rejected without leftovers' {
+    $dir = Join-Path $work 'tgz-bad'
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $good = Join-Path $dir 'good.tgz'
+    tar -czf $good -C $src .
+    $bytes = [IO.File]::ReadAllBytes($good)
+    $bytes[$bytes.Length - 6] = $bytes[$bytes.Length - 6] -bxor 0xFF
+    [IO.File]::WriteAllBytes((Join-Path $dir 'bad.tgz'), $bytes)
+    Remove-Item -LiteralPath $good
+    $r = Invoke-Unbox @('extract', (Join-Path $dir 'bad.tgz'))
+    Assert ($r.Code -eq 1) "exit $($r.Code): $($r.Out)"
+    Assert (-not (Test-Path -LiteralPath (Join-Path $dir 'bad'))) 'output delivered'
+    Assert-NoLeftovers $dir
+}
+
+Check 'mark of the web reaches every file' {
+    $dir = Join-Path $work 'motw'
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $archive = Join-Path $dir 'web.zip'
+    Copy-Item -LiteralPath $zip -Destination $archive
+    Set-Content -LiteralPath $archive -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3"
+    $r = Invoke-Unbox @('extract', $archive)
+    Assert ($r.Code -eq 0) "exit $($r.Code): $($r.Err)"
+    $files = @(Get-ChildItem -LiteralPath (Join-Path $dir 'web') -Recurse -File)
+    Assert ($files.Count -ge 3) "only $($files.Count) files"
+    foreach ($f in $files) {
+        $zone = Get-Content -LiteralPath $f.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue
+        Assert ("$zone" -match 'ZoneId=3') "no zone on $($f.Name)"
+    }
+}
+
 Check 'plain gzip stream keeps one layer' {
     $dir = Join-Path $work 'gz'
     New-Item -ItemType Directory -Path $dir | Out-Null

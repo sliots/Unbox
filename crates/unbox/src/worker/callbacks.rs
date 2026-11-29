@@ -183,12 +183,42 @@ impl IStreamGetSize_Impl for MultiVolumeStream_Impl {
 // Output stream
 // ---------------------------------------------------------------------------
 
+/// Small writes are gathered up to this size before they reach the file.
+const OUT_BUFFER: usize = 256 << 10;
+
 #[derive(Default)]
 pub struct OutState {
     file: Option<File>,
+    buffer: Vec<u8>,
     crc: crc32fast::Hasher,
     written: u64,
     write_error: u32,
+}
+
+impl OutState {
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buffer.is_empty() {
+            if let Some(file) = self.file.as_mut() {
+                file.write_all(&self.buffer)?;
+            }
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+
+    /// Flush and close; `false` when the buffered tail could not be written.
+    fn close(&mut self) -> bool {
+        let flushed = match self.flush() {
+            Ok(()) => true,
+            Err(e) => {
+                self.write_error = e.raw_os_error().unwrap_or(29) as u32;
+                false
+            }
+        };
+        self.file = None;
+        self.buffer = Vec::new();
+        flushed
+    }
 }
 
 #[implement(ISequentialOutStream)]
@@ -214,9 +244,20 @@ impl ISequentialOutStream_Impl for OutFileStream_Impl {
             return E_ABORT; // Over budget: stop the task.
         }
         let buffer: &[u8] = if size == 0 { &[] } else { std::slice::from_raw_parts(data as *const u8, size as usize) };
-        let result = state.file.as_mut().unwrap().write(buffer);
+        let result = if buffer.len() >= OUT_BUFFER / 2 {
+            state.flush().and_then(|_| state.file.as_mut().unwrap().write_all(buffer))
+        } else {
+            let room = state.buffer.len() + buffer.len() <= OUT_BUFFER;
+            let flushed = if room { Ok(()) } else { state.flush() };
+            flushed.map(|_| {
+                if state.buffer.capacity() == 0 {
+                    state.buffer.reserve(OUT_BUFFER);
+                }
+                state.buffer.extend_from_slice(buffer);
+            })
+        };
         let (written, hr) = match &result {
-            Ok(n) => (*n, S_OK),
+            Ok(()) => (buffer.len(), S_OK),
             Err(e) => {
                 state.write_error = e.raw_os_error().unwrap_or(29) as u32; // ERROR_WRITE_FAULT
                 (0, io_hr(e))
@@ -233,6 +274,295 @@ impl ISequentialOutStream_Impl for OutFileStream_Impl {
             *processed = written as u32;
         }
         hr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pipe: one decoded stream handed from one extraction to the next in memory
+// (the TAR inside a .tar.gz never touches the disk)
+// ---------------------------------------------------------------------------
+
+/// Decoded bytes the producer may run ahead of the consumer.
+const PIPE_CAPACITY: usize = 32 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReaderState {
+    Reading,
+    /// The consumer has all it needs; the rest of the stream is discarded.
+    Done,
+    Failed,
+}
+
+struct PipeState {
+    chunks: std::collections::VecDeque<Vec<u8>>,
+    head: usize,
+    queued: usize,
+    /// `Some(true)`: the stream ended normally; `Some(false)`: the producer failed.
+    writer: Option<bool>,
+    reader: ReaderState,
+}
+
+pub struct Pipe {
+    state: Mutex<PipeState>,
+    changed: std::sync::Condvar,
+}
+
+impl Pipe {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Pipe {
+            state: Mutex::new(PipeState { chunks: Default::default(), head: 0, queued: 0, writer: None, reader: ReaderState::Reading }),
+            changed: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Hand `data` to the consumer; `false` when the producer must stop.
+    fn push(&self, data: &[u8]) -> bool {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            match state.reader {
+                ReaderState::Failed => return false,
+                ReaderState::Done => return true,
+                ReaderState::Reading if state.queued < PIPE_CAPACITY => break,
+                ReaderState::Reading => {}
+            }
+            if control().canceled() {
+                return false;
+            }
+            state = self.changed.wait_timeout(state, std::time::Duration::from_millis(100)).unwrap().0;
+        }
+        state.queued += data.len();
+        state.chunks.push_back(data.to_vec());
+        self.changed.notify_all();
+        true
+    }
+
+    /// Fill `out` with the next bytes; `Ok(0)` at the end of the stream.
+    fn pull(&self, out: &mut [u8]) -> Result<usize, ()> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(front) = state.chunks.front() {
+                let n = (front.len() - state.head).min(out.len());
+                out[..n].copy_from_slice(&front[state.head..state.head + n]);
+                let exhausted = state.head + n == front.len();
+                if exhausted {
+                    state.chunks.pop_front();
+                    state.head = 0;
+                } else {
+                    state.head += n;
+                }
+                state.queued -= n;
+                self.changed.notify_all();
+                return Ok(n);
+            }
+            match state.writer {
+                Some(true) => return Ok(0),
+                Some(false) => return Err(()),
+                None if control().canceled() => return Err(()),
+                None => state = self.changed.wait_timeout(state, std::time::Duration::from_millis(100)).unwrap().0,
+            }
+        }
+    }
+
+    /// Read until `out` is full or the stream ends.
+    pub fn pull_exact(&self, out: &mut [u8]) -> Result<usize, ()> {
+        let mut filled = 0;
+        while filled < out.len() {
+            match self.pull(&mut out[filled..])? {
+                0 => break,
+                n => filled += n,
+            }
+        }
+        Ok(filled)
+    }
+
+    /// The producer is done (`ok`) or failed. Only the first call counts.
+    pub fn close_writer(&self, ok: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.writer.get_or_insert(ok);
+        self.changed.notify_all();
+    }
+
+    pub fn close_reader(&self, failed: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.reader = if failed { ReaderState::Failed } else { ReaderState::Done };
+        state.chunks.clear();
+        state.queued = 0;
+        self.changed.notify_all();
+    }
+}
+
+/// The consumer side of a `Pipe`, with the bytes already peeked at put back in front.
+#[implement(ISequentialInStream)]
+pub struct PipeReader {
+    pipe: Arc<Pipe>,
+    prefix: Mutex<(Vec<u8>, usize)>,
+}
+
+impl PipeReader {
+    pub fn create(pipe: Arc<Pipe>, prefix: Vec<u8>) -> ISequentialInStream {
+        PipeReader { pipe, prefix: Mutex::new((prefix, 0)) }.into()
+    }
+}
+
+impl ISequentialInStream_Impl for PipeReader_Impl {
+    unsafe fn Read(&self, data: *mut c_void, size: u32, processed: *mut u32) -> HRESULT {
+        if !processed.is_null() {
+            *processed = 0;
+        }
+        if size == 0 {
+            return S_OK;
+        }
+        let out = std::slice::from_raw_parts_mut(data as *mut u8, size as usize);
+        let mut prefix = self.prefix.lock().unwrap();
+        let (bytes, used) = &mut *prefix;
+        let n = if *used < bytes.len() {
+            let n = (bytes.len() - *used).min(out.len());
+            out[..n].copy_from_slice(&bytes[*used..*used + n]);
+            *used += n;
+            n
+        } else {
+            drop(prefix);
+            match self.pipe.pull(out) {
+                Ok(n) => n,
+                Err(()) => return E_ABORT,
+            }
+        };
+        if !processed.is_null() {
+            *processed = n as u32;
+        }
+        S_OK
+    }
+}
+
+#[implement(ISequentialOutStream)]
+struct PipeWriter {
+    pipe: Arc<Pipe>,
+    budget: Arc<OutputBudget>,
+    on_written: Arc<dyn Fn(u64) + Send + Sync>,
+}
+
+impl ISequentialOutStream_Impl for PipeWriter_Impl {
+    unsafe fn Write(&self, data: *const c_void, size: u32, processed: *mut u32) -> HRESULT {
+        if !processed.is_null() {
+            *processed = 0;
+        }
+        if !control().check() || !self.budget.consume(size as u64) {
+            return E_ABORT;
+        }
+        let buffer: &[u8] = if size == 0 { &[] } else { std::slice::from_raw_parts(data as *const u8, size as usize) };
+        if !self.pipe.push(buffer) {
+            self.budget.settle(size as u64, 0);
+            return E_ABORT;
+        }
+        self.budget.settle(size as u64, size as u64);
+        (self.on_written)(size as u64);
+        if !processed.is_null() {
+            *processed = size;
+        }
+        S_OK
+    }
+}
+
+#[derive(Default)]
+pub struct StreamShared {
+    result: Mutex<Option<i32>>,
+    pushed: AtomicU64,
+}
+
+impl StreamShared {
+    /// The single-stream extraction as an `ExtractOutcome` (nothing delivered to disk).
+    pub fn outcome(&self) -> ExtractOutcome {
+        let mut outcome = ExtractOutcome { completed_bytes: self.pushed.load(Ordering::Acquire), ..Default::default() };
+        match *self.result.lock().unwrap() {
+            Some(op_result::OK) => {}
+            Some(result) => {
+                outcome.has_error = true;
+                match result {
+                    op_result::WRONG_PASSWORD => outcome.wrong_password = true,
+                    op_result::CRC_ERROR => outcome.crc_error = true,
+                    op_result::DATA_ERROR => outcome.data_error = true,
+                    op_result::UNSUPPORTED_METHOD => outcome.unsupported = true,
+                    _ => {}
+                }
+            }
+            None => outcome.missing = 1,
+        }
+        outcome
+    }
+
+    /// The decoder itself reported bad data (not merely a stop asked by the consumer).
+    pub fn decoder_failed(&self) -> bool {
+        self.result.lock().unwrap().is_some_and(|r| r != op_result::OK)
+    }
+}
+
+/// Extract the single stream of a compressed file (gzip, xz, zstd …) into a `Pipe`.
+#[implement(IArchiveExtractCallback)]
+pub struct StreamCallback {
+    pipe: Arc<Pipe>,
+    budget: Arc<OutputBudget>,
+    progress: Arc<Progress>,
+    current_name: Arc<Mutex<String>>,
+    total: u64,
+    shared: Arc<StreamShared>,
+}
+
+impl StreamCallback {
+    pub fn create(
+        pipe: Arc<Pipe>,
+        budget: Arc<OutputBudget>,
+        progress: Arc<Progress>,
+        current_name: Arc<Mutex<String>>,
+        total: u64,
+    ) -> (IArchiveExtractCallback, Arc<StreamShared>) {
+        let shared = Arc::new(StreamShared::default());
+        (StreamCallback { pipe, budget, progress, current_name, total, shared: shared.clone() }.into(), shared)
+    }
+}
+
+impl IArchiveExtractCallback_Impl for StreamCallback_Impl {
+    unsafe fn SetTotal(&self, _total: u64) -> HRESULT {
+        S_OK
+    }
+    unsafe fn SetCompleted(&self, _complete: *const u64) -> HRESULT {
+        if !control().check() || self.budget.exceeded() {
+            E_ABORT
+        } else {
+            S_OK
+        }
+    }
+    unsafe fn GetStream(&self, index: u32, stream: *mut *mut c_void, ask_mode: i32) -> HRESULT {
+        if stream.is_null() {
+            return E_POINTER;
+        }
+        *stream = std::ptr::null_mut();
+        if index != 0 || ask_mode != ask::EXTRACT {
+            return S_OK;
+        }
+        let shared = self.shared.clone();
+        let progress = self.progress.clone();
+        let name = self.current_name.clone();
+        let total = self.total;
+        let writer: ISequentialOutStream = PipeWriter {
+            pipe: self.pipe.clone(),
+            budget: self.budget.clone(),
+            on_written: Arc::new(move |n| {
+                let completed = shared.pushed.fetch_add(n, Ordering::AcqRel) + n;
+                let file = name.lock().unwrap().clone();
+                progress.report(&file, completed, total);
+            }),
+        }
+        .into();
+        *stream = writer.into_raw();
+        S_OK
+    }
+    unsafe fn PrepareOperation(&self, _ask_mode: i32) -> HRESULT {
+        S_OK
+    }
+    unsafe fn SetOperationResult(&self, result: i32) -> HRESULT {
+        *self.shared.result.lock().unwrap() = Some(result);
+        self.pipe.close_writer(result == op_result::OK);
+        S_OK
     }
 }
 
@@ -449,40 +779,75 @@ pub struct ExtractOutcome {
     pub write_error: u32,
     pub missing: u32,
     pub completed_bytes: u64,
+    /// Items the engine announced (streamed archives only learn this while extracting).
+    pub seen: u32,
+    /// Items left out by policy (streamed archives only).
+    pub filtered: u32,
+    /// Delivered items whose data did not decode cleanly (kept for salvage).
+    pub damaged: Vec<String>,
+}
+
+/// What to do with one item of an archive read as a stream, decided when it arrives.
+pub enum ItemDecision {
+    Extract(String),
+    Filtered,
+    Unsafe,
+    Ignore,
+}
+
+pub type Decide = Box<dyn Fn(&IInArchive, u32) -> ItemDecision + Send + Sync>;
+
+/// Where the target path of each item comes from.
+pub enum ItemSource {
+    /// Decided before extraction for every index.
+    Planned { target_paths: Vec<String>, to_extract: Vec<bool> },
+    /// Decided as each item arrives (a TAR read as a stream).
+    Streamed(Decide),
 }
 
 struct ExtractState {
     disposition: Vec<Disposition>,
+    to_extract: Vec<bool>,
     outcome: ExtractOutcome,
     current: Option<Current>,
+    /// The parent chain of the last created file, kept pinned for its siblings.
+    parent: Option<(String, PinnedDirectories)>,
+}
+
+impl ExtractState {
+    fn grow(&mut self, len: usize) {
+        if self.disposition.len() < len {
+            self.disposition.resize(len, Disposition::Unseen);
+            self.to_extract.resize(len, false);
+        }
+        self.outcome.seen = self.outcome.seen.max(len as u32);
+    }
 }
 
 pub struct ExtractShared {
     state: Mutex<ExtractState>,
     completed: AtomicU64,
-    to_extract: Vec<bool>,
 }
 
 impl ExtractShared {
     /// Final bookkeeping once `Extract` has returned.
     pub fn finish(&self) -> ExtractOutcome {
         let mut state = self.state.lock().unwrap();
+        state.parent = None;
         if let Some(current) = state.current.take() {
             if let Some(out) = current.out {
-                let error = out.lock().unwrap().write_error;
-                if error != 0 {
-                    state.outcome.write_error = error;
+                let mut out = out.lock().unwrap();
+                out.close();
+                if out.write_error != 0 {
+                    state.outcome.write_error = out.write_error;
                 }
             }
         }
         let missing = state
             .disposition
             .iter()
-            .enumerate()
-            .filter(|(i, d)| {
-                self.to_extract.get(*i).copied().unwrap_or(false)
-                    && !matches!(d, Disposition::Delivered | Disposition::UnsafeRejected | Disposition::Failed)
-            })
+            .zip(&state.to_extract)
+            .filter(|(d, wanted)| **wanted && !matches!(d, Disposition::Delivered | Disposition::UnsafeRejected | Disposition::Failed))
             .count() as u32;
         let mut outcome = std::mem::take(&mut state.outcome);
         outcome.missing = missing;
@@ -495,10 +860,12 @@ pub struct ExtractConfig {
     pub archive: IInArchive,
     pub extraction_root: String,
     pub canonical_root: String,
-    pub target_paths: Vec<String>,
-    pub to_extract: Vec<bool>,
+    pub items: ItemSource,
     pub total_bytes: u64,
-    pub progress: Arc<Progress>,
+    /// `None`: progress is reported by someone else (the stream feeding this archive).
+    pub progress: Option<Arc<Progress>>,
+    /// Updated with the item being written, when set.
+    pub current_name: Option<Arc<Mutex<String>>>,
     pub password: Option<Arc<ArchivePassword>>,
     pub budget: Arc<OutputBudget>,
 }
@@ -511,14 +878,19 @@ pub struct ExtractCallback {
 
 impl ExtractCallback {
     pub fn create(config: ExtractConfig) -> (IArchiveExtractCallback, Arc<ExtractShared>) {
+        let to_extract = match &config.items {
+            ItemSource::Planned { to_extract, .. } => to_extract.clone(),
+            ItemSource::Streamed(_) => Vec::new(),
+        };
         let shared = Arc::new(ExtractShared {
             state: Mutex::new(ExtractState {
-                disposition: vec![Disposition::Unseen; config.to_extract.len()],
+                disposition: vec![Disposition::Unseen; to_extract.len()],
+                to_extract,
                 outcome: ExtractOutcome::default(),
                 current: None,
+                parent: None,
             }),
             completed: AtomicU64::new(0),
-            to_extract: config.to_extract.clone(),
         });
         (ExtractCallback { config, shared: shared.clone() }.into(), shared)
     }
@@ -532,6 +904,9 @@ fn relative_to(full: &str, root: &str) -> String {
         full.to_string()
     }
 }
+
+/// Files at least this large get their disk space reserved up front.
+const PREALLOCATE_FROM: u64 = 1 << 20;
 
 impl IArchiveExtractCallback_Impl for ExtractCallback_Impl {
     unsafe fn SetTotal(&self, _total: u64) -> HRESULT {
@@ -565,14 +940,48 @@ impl IArchiveExtractCallback_Impl for ExtractCallback_Impl {
             }
         };
 
-        if i >= cfg.to_extract.len() || !cfg.to_extract[i] || ask_mode != ask::EXTRACT || i >= cfg.target_paths.len() {
-            mark(&mut state, Disposition::SkippedOrFiltered);
-            return S_OK;
+        let rel = match &cfg.items {
+            ItemSource::Planned { target_paths, to_extract } => {
+                if i >= to_extract.len() || !to_extract[i] || ask_mode != ask::EXTRACT || i >= target_paths.len() {
+                    mark(&mut state, Disposition::SkippedOrFiltered);
+                    return S_OK;
+                }
+                target_paths[i].clone()
+            }
+            ItemSource::Streamed(decide) => {
+                state.grow(i + 1);
+                if ask_mode != ask::EXTRACT {
+                    mark(&mut state, Disposition::SkippedOrFiltered);
+                    return S_OK;
+                }
+                match decide(&cfg.archive, index) {
+                    ItemDecision::Extract(path) => {
+                        state.to_extract[i] = true;
+                        path
+                    }
+                    ItemDecision::Filtered => {
+                        state.outcome.filtered += 1;
+                        mark(&mut state, Disposition::SkippedOrFiltered);
+                        return S_OK;
+                    }
+                    ItemDecision::Unsafe => {
+                        state.outcome.unsafe_count += 1;
+                        mark(&mut state, Disposition::UnsafeRejected);
+                        return S_OK;
+                    }
+                    ItemDecision::Ignore => {
+                        mark(&mut state, Disposition::SkippedOrFiltered);
+                        return S_OK;
+                    }
+                }
+            }
+        };
+        if let Some(name) = &cfg.current_name {
+            *name.lock().unwrap() = rel.clone();
         }
-        let rel = &cfg.target_paths[i];
         let is_dir = item_property(&cfg.archive, index, prop::IS_DIR).as_bool();
 
-        let Some(full) = resolve_destination(&cfg.extraction_root, rel) else {
+        let Some(full) = resolve_destination(&cfg.extraction_root, &rel) else {
             state.outcome.unsafe_count += 1;
             mark(&mut state, Disposition::UnsafeRejected);
             return S_OK;
@@ -590,14 +999,20 @@ impl IArchiveExtractCallback_Impl for ExtractCallback_Impl {
             return S_OK;
         }
 
-        // Keep the verified parent chain pinned until the output handle is checked.
-        let mut parents = PinnedDirectories::default();
+        // Keep the verified parent chain pinned until the output handle is checked; the
+        // chain stays pinned for the next file of the same folder, which saves walking
+        // it again for every file.
         let parent = Path::new(&full).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        if let Err(error) = ensure_directory(&cfg.canonical_root, &parent, &mut parents) {
-            state.outcome.has_error = true;
-            state.outcome.unsafe_count += 1;
-            mark(&mut state, Disposition::UnsafeRejected);
-            return hr_from_win32(if error == 0 { 5 } else { error });
+        if !state.parent.as_ref().is_some_and(|(cached, _)| unbox_core::eq_ignore_case(cached, &parent)) {
+            state.parent = None;
+            let mut parents = PinnedDirectories::default();
+            if let Err(error) = ensure_directory(&cfg.canonical_root, &parent, &mut parents) {
+                state.outcome.has_error = true;
+                state.outcome.unsafe_count += 1;
+                mark(&mut state, Disposition::UnsafeRejected);
+                return hr_from_win32(if error == 0 { 5 } else { error });
+            }
+            state.parent = Some((parent, parents));
         }
         let (file, actual) = match create_output_file(&full, &cfg.canonical_root) {
             Ok(created) => created,
@@ -607,7 +1022,9 @@ impl IArchiveExtractCallback_Impl for ExtractCallback_Impl {
                 return hr_from_win32(error);
             }
         };
-        drop(parents);
+        if let Some(size) = item_property(&cfg.archive, index, prop::SIZE).as_u64().filter(|s| *s >= PREALLOCATE_FROM) {
+            crate::win::fs::preallocate(&file, size);
+        }
 
         let out_state = Arc::new(Mutex::new(OutState { file: Some(file), ..Default::default() }));
         let shared = self.shared.clone();
@@ -619,7 +1036,9 @@ impl IArchiveExtractCallback_Impl for ExtractCallback_Impl {
             budget: cfg.budget.clone(),
             on_written: Arc::new(move |n| {
                 let completed = shared.completed.fetch_add(n, Ordering::AcqRel) + n;
-                progress.report(&rel_for_progress, completed, total);
+                if let Some(progress) = &progress {
+                    progress.report(&rel_for_progress, completed, total);
+                }
             }),
         }
         .into();
@@ -636,6 +1055,7 @@ impl IArchiveExtractCallback_Impl for ExtractCallback_Impl {
         let mut state = self.shared.state.lock().unwrap();
         let current = state.current.take();
         let root = &self.config.extraction_root;
+        let mut result = result;
         if let Some(current) = &current {
             let mut item = DeliveredItem {
                 rel_disk_path: relative_to(&current.disk_path, root),
@@ -647,12 +1067,18 @@ impl IArchiveExtractCallback_Impl for ExtractCallback_Impl {
             };
             if let Some(out) = &current.out {
                 let mut out = out.lock().unwrap();
-                out.file = None; // Close the handle now, whatever the engine still holds.
+                // Close the handle now, whatever the engine still holds.
+                if !out.close() && result == op_result::OK {
+                    result = -1;
+                }
                 item.size = out.written;
                 item.crc = std::mem::take(&mut out.crc).finalize();
                 if out.write_error != 0 {
                     state.outcome.write_error = out.write_error;
                 }
+            }
+            if result != op_result::OK && !current.is_dir {
+                state.outcome.damaged.push(item.rel_disk_path.clone());
             }
             state.outcome.delivered.push(item);
             if let Some(slot) = state.disposition.get_mut(current.index as usize) {

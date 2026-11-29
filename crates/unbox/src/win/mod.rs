@@ -83,6 +83,15 @@ impl Drop for Handle {
 unsafe impl Send for Handle {}
 unsafe impl Sync for Handle {}
 
+/// A second handle to the same open object (same access, same sharing restrictions).
+pub fn duplicate_handle(handle: &Handle) -> Option<Handle> {
+    use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut copy: HANDLE = std::ptr::null_mut();
+    let ok = unsafe { DuplicateHandle(GetCurrentProcess(), handle.raw(), GetCurrentProcess(), &mut copy, 0, 0, DUPLICATE_SAME_ACCESS) };
+    (ok != 0 && !copy.is_null()).then_some(Handle(copy))
+}
+
 /// `GetFullPathNameW`.
 pub fn full_path_name(path: &OsStr) -> Option<String> {
     let input = wide(path);

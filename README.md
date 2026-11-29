@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/sliots/Unbox/releases">
-    <img src="https://img.shields.io/badge/Version-v2.0.11-00C853?style=for-the-badge&logo=github&labelColor=000000" alt="Release">
+    <img src="https://img.shields.io/badge/Version-v2.0.12-00C853?style=for-the-badge&logo=github&labelColor=000000" alt="Release">
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows_11_%7C_10-0078D4?style=for-the-badge&logo=windows&labelColor=000000" alt="Platform">
   <img src="https://img.shields.io/badge/Core-Rust_%7C_Slint-B7410E?style=for-the-badge&logo=rust&labelColor=000000" alt="Core">
@@ -44,6 +44,7 @@
 | 多个压缩包 | 每个一个窗口 | 一次打开多个（多选后回车或右键解压，或解压途中再双击一个）时**在同一个窗口里依次解压**，显示“2/5”；标题栏的关闭按钮会放弃整个队列 |
 | 分发 | 手动下载便携包 | GitHub Actions 自动构建、测试、发布；**支持 Scoop 安装** |
 | 进度 | — | 解分卷时显示“分卷 3/7”，解内层压缩包时显示“第 2 层”；速度按 2 秒窗口平均，曲线不再来回摆动；剩余时间平稳倒数，按“45 秒 / 2 分 10 秒 / 21 分钟”分档显示 |
+| 性能 | — | `.tar.gz` / `.tgz` / `.tar.zst` 等**一遍解完**，中间的 tar 只在内存里流过、不写磁盘；回收前的摘要复核和“来自网络”标记多线程进行（复核时显示百分比）；大文件预先分配磁盘空间，小文件写入合并，同一目录下的文件不再重复校验父目录；按 CPU 核数多线程解码 |
 | 套娃压缩包 | — | 解出来只有一个文件且按内容判断是压缩包（不看后缀名，跳过 docx / apk 等文档与安装包）时继续解开，最多 4 层；内层压缩包与源包同等对待：默认保留在解压结果里，勾选“移入回收站”时一并回收 |
 | 分卷 | — | `.7z.001` / `.zip.001` 等编号分卷**直接跨卷读取**，不再先拼出一份完整副本；打开任意一卷（`.002`、`.part3.rar`、`.z01`、`.r00`）都会从首卷开始；缺卷时直接指出缺的是哪一卷；勾选“移入回收站”时回收全部分卷 |
 | 命令行 | — | `unbox extract <压缩包>` 无窗口解压（同一条校验与提交路径） |
@@ -98,7 +99,7 @@ scoop install https://raw.githubusercontent.com/sliots/Unbox/rust/bucket/unbox.j
 
 ### 便携包
 
-从 [Releases](https://github.com/sliots/Unbox/releases) 下载 `Unbox-v2.0.11-win-x64.zip`（可用同页的 `SHA256SUMS.txt` 校验），解压到常用目录后执行：
+从 [Releases](https://github.com/sliots/Unbox/releases) 下载 `Unbox-v2.0.12-win-x64.zip`（可用同页的 `SHA256SUMS.txt` 校验），解压到常用目录后执行：
 
 ```powershell
 .\unbox.exe register      # 登记关联并打开“默认应用”设置
@@ -148,7 +149,7 @@ unbox extract D:\Downloads\project.7z --password secret
 cargo build --release -p unbox            # target\release\unbox.exe
 copy assets\7z.dll target\release\        # 7z.dll 需与 unbox.exe 同目录
 .\scripts\package.ps1                     # 生成 dist\Unbox-v<版本>-win-x64.zip 与 SHA256SUMS.txt
-.\scripts\smoke-test.ps1 -PackageDir dist\Unbox-v2.0.11-win-x64
+.\scripts\smoke-test.ps1 -PackageDir dist\Unbox-v2.0.12-win-x64
 ```
 
 在 macOS / Linux 上交叉编译（需要 LLVM 提供 `clang-cl`、`llvm-rc`，首次会自动下载 MSVC CRT 与 Windows SDK）：
@@ -175,7 +176,7 @@ bucket/unbox.json   Scoop 清单（发布时由 CI 自动更新版本与哈希�
 - **发布**（`.github/workflows/release.yml`）：推送与 `Cargo.toml` 版本一致的标签即可：
 
   ```bash
-  git tag v2.0.11 && git push origin v2.0.11
+  git tag v2.0.12 && git push origin v2.0.12
   ```
 
   工作流会构建、测试、创建 GitHub Release（zip + SHA256SUMS.txt），并把新版本号与哈希写回 `rust` 分支的 `bucket/unbox.json`。

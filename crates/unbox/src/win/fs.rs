@@ -197,6 +197,43 @@ pub fn ensure_directory(canonical_root: &str, full_path: &str, pinned: &mut Pinn
     Ok(())
 }
 
+/// Write `data` as the named alternate stream of the file behind `file`, opening the
+/// stream relative to that handle (never by path). `false` when that is not possible.
+pub fn write_stream_of(file: &Handle, stream: &str, data: &[u8]) -> bool {
+    let mut name: Vec<u16> = format!(":{stream}").encode_utf16().collect();
+    let mut unicode = UnicodeString { length: (name.len() * 2) as u16, maximum_length: (name.len() * 2) as u16, buffer: name.as_mut_ptr() };
+    let mut attrs = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: file.raw(),
+        object_name: &mut unicode,
+        attributes: 0x40, // OBJ_CASE_INSENSITIVE
+        security_descriptor: std::ptr::null_mut(),
+        security_quality_of_service: std::ptr::null_mut(),
+    };
+    let mut io = IoStatusBlock { status: 0, information: 0 };
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            GENERIC_WRITE | SYNCHRONIZE_ACCESS,
+            &mut attrs,
+            &mut io,
+            std::ptr::null_mut(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ,
+            5,           // FILE_OVERWRITE_IF
+            0x40 | 0x20, // NON_DIRECTORY_FILE | SYNCHRONOUS_IO_NONALERT
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status < 0 || handle.is_null() {
+        return false;
+    }
+    let mut stream_file = unsafe { File::from_raw_handle(handle as _) };
+    std::io::Write::write_all(&mut stream_file, data).is_ok()
+}
+
 /// Lexical first gate: join `rel` below `root` and require the Win32-normalised
 /// result to stay below the normalised root.
 pub fn resolve_destination(root: &str, rel: &str) -> Option<String> {
@@ -254,10 +291,25 @@ pub fn create_output_file(path: &str, canonical_root: &str) -> Result<(File, Str
     Err(if last_error == 0 { ERROR_ACCESS_DENIED } else { last_error })
 }
 
+/// Reserve `size` bytes of disk for a new output file so a large file is laid out in one
+/// piece. Best effort; space beyond the written length is released on close.
+pub fn preallocate(file: &File, size: u64) {
+    let info = FILE_ALLOCATION_INFO { AllocationSize: size.min(i64::MAX as u64) as i64 };
+    unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as HANDLE,
+            FileAllocationInfo,
+            &info as *const _ as *const c_void,
+            std::mem::size_of::<FILE_ALLOCATION_INFO>() as u32,
+        );
+    }
+}
+
 /// Open an input file for reading. With `reject_reparse`, links and directories are
 /// refused (used for volumes requested by the 7-Zip handler).
 pub fn open_input(path: &str, reject_reparse: bool) -> Option<File> {
-    let flags = if reject_reparse { FILE_FLAG_OPEN_REPARSE_POINT } else { FILE_ATTRIBUTE_NORMAL };
+    // Archives are mostly read front to back: ask the cache manager for a larger read-ahead.
+    let flags = FILE_FLAG_SEQUENTIAL_SCAN | if reject_reparse { FILE_FLAG_OPEN_REPARSE_POINT } else { FILE_ATTRIBUTE_NORMAL };
     let handle = unsafe {
         CreateFileW(wide(path).as_ptr(), GENERIC_READ, FILE_SHARE_READ, std::ptr::null(), OPEN_EXISTING, flags, std::ptr::null_mut())
     };

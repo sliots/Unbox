@@ -18,7 +18,7 @@ use unbox_core::catalog::{classify, default_stream_name, ArchiveKind};
 use unbox_core::decode::{candidate_code_pages, code_page_label, decode_one, utf8_validity};
 use unbox_core::ipc::*;
 use unbox_core::manifest::{Manifest, ManifestItem};
-use unbox_core::raw_names::{looks_like_tar, looks_like_zip, read_raw_names, sniff_archive};
+use unbox_core::raw_names::{is_tar_header, looks_like_tar, looks_like_zip, read_raw_names, sniff_archive};
 use unbox_core::sanitize::{has_illegal_chars, is_mac_auxiliary, is_safe_relative_syntax, normalize_separators, sanitize_relative_path};
 use windows_core::Interface;
 
@@ -139,14 +139,7 @@ fn build_item_plan(archive: &IInArchive, count: u32, archive_path: &str, cp: u32
             path = default_stream_name(&classify(&leaf), &leaf);
         }
 
-        let present = |id| item_property(archive, index, id).is_present();
-        if !is_safe_relative_syntax(&path)
-            || present(prop::SYM_LINK)
-            || present(prop::NT_REPARSE)
-            || present(prop::HARD_LINK)
-            || present(prop::COPY_LINK)
-            || present(prop::IS_ALT_STREAM)
-        {
+        if is_unsafe_item(archive, index, &path) {
             plan.unsafe_items += 1;
             continue;
         }
@@ -156,7 +149,7 @@ fn build_item_plan(archive: &IInArchive, count: u32, archive_path: &str, cp: u32
         let is_dir = item_property(archive, index, prop::IS_DIR).as_bool();
 
         if is_tar {
-            path = path.split('\\').filter(|s| !s.is_empty() && *s != ".").collect::<Vec<_>>().join("\\");
+            path = strip_dot_segments(&path);
             if path.is_empty() {
                 if !is_dir {
                     plan.unsafe_items += 1;
@@ -183,6 +176,40 @@ fn build_item_plan(archive: &IInArchive, count: u32, archive_path: &str, cp: u32
         }
     }
     plan
+}
+
+/// Links, alternate streams and paths that are not plain relative names.
+fn is_unsafe_item(archive: &IInArchive, index: u32, path: &str) -> bool {
+    let present = |id| item_property(archive, index, id).is_present();
+    !is_safe_relative_syntax(path)
+        || present(prop::SYM_LINK)
+        || present(prop::NT_REPARSE)
+        || present(prop::HARD_LINK)
+        || present(prop::COPY_LINK)
+        || present(prop::IS_ALT_STREAM)
+}
+
+/// TAR names often start with `./`; those segments name the root itself.
+fn strip_dot_segments(path: &str) -> String {
+    path.split('\\').filter(|s| !s.is_empty() && *s != ".").collect::<Vec<_>>().join("\\")
+}
+
+/// The decision for one entry of a TAR read as a stream, made when the entry arrives
+/// (same rules as `build_item_plan`; illegal names are renamed, as for inner archives).
+fn decide_streamed(archive: &IInArchive, index: u32) -> ItemDecision {
+    let path = item_property(archive, index, prop::PATH).as_string().unwrap_or_default();
+    if is_unsafe_item(archive, index, &path) {
+        return ItemDecision::Unsafe;
+    }
+    let path = strip_dot_segments(&normalize_separators(&path));
+    if path.is_empty() {
+        let is_dir = item_property(archive, index, prop::IS_DIR).as_bool();
+        return if is_dir { ItemDecision::Ignore } else { ItemDecision::Unsafe };
+    }
+    if is_mac_auxiliary(&path) {
+        return ItemDecision::Filtered;
+    }
+    ItemDecision::Extract(if has_illegal_chars(&path) { sanitize_relative_path(&path) } else { path })
 }
 
 fn encoding_options(preferred: u32, archive_path: &str) -> Vec<EncodingOption> {
@@ -472,10 +499,10 @@ fn expand_inner(
         archive: archive.clone(),
         extraction_root: deliver_dir.clone(),
         canonical_root: canonical,
-        target_paths: plan.target_paths.clone(),
-        to_extract: plan.to_extract.clone(),
+        items: ItemSource::Planned { target_paths: plan.target_paths.clone(), to_extract: plan.to_extract.clone() },
         total_bytes: plan.declared_bytes,
-        progress: Arc::new(Progress::new(Phase::Inner, plan.all_sizes_known).at_layer(layer)),
+        progress: Some(Arc::new(Progress::new(Phase::Inner, plan.all_sizes_known).at_layer(layer))),
+        current_name: None,
         password,
         budget: budget.clone(),
     });
@@ -528,6 +555,166 @@ fn expand_inner(
         result.delivery_root = deliver_name;
     }
     result
+}
+
+/// Lets COM objects of the TAR reader move to the thread that drives it (the process
+/// is in the multithreaded apartment).
+struct Movable<T>(T);
+unsafe impl<T> Send for Movable<T> {}
+
+enum Consumed {
+    NotTar,
+    Failed,
+    Done { hr: windows::core::HRESULT, outcome: ExtractOutcome, damaged_archive: bool },
+}
+
+/// Read the TAR arriving through `pipe` and extract it below `root`.
+fn consume_tar(
+    tar: Movable<IInArchive>,
+    pipe: Arc<Pipe>,
+    root: String,
+    canonical: String,
+    current: Arc<Mutex<String>>,
+    budget: Arc<OutputBudget>,
+) -> Consumed {
+    let _com = ComApartment::init();
+    let tar = tar.0;
+    let mut head = vec![0u8; 512];
+    let Ok(got) = pipe.pull_exact(&mut head) else {
+        pipe.close_reader(true);
+        return Consumed::Failed;
+    };
+    head.truncate(got);
+    if !is_tar_header(&head) {
+        pipe.close_reader(true);
+        return Consumed::NotTar;
+    }
+    let input = PipeReader::create(pipe.clone(), head);
+    let opened = tar.cast::<IArchiveOpenSeq>().is_ok_and(|seq| unsafe { seq.OpenSeq(input.as_raw()) } == S_OK);
+    if !opened {
+        pipe.close_reader(true);
+        return Consumed::Failed;
+    }
+    let (callback, shared) = ExtractCallback::create(ExtractConfig {
+        archive: tar.clone(),
+        extraction_root: root,
+        canonical_root: canonical,
+        items: ItemSource::Streamed(Box::new(decide_streamed)),
+        total_bytes: 0,
+        progress: None,
+        current_name: Some(current),
+        password: None,
+        budget: budget.clone(),
+    });
+    let hr = unsafe { tar.Extract(std::ptr::null(), u32::MAX, 0, callback.as_raw()) };
+    let outcome = shared.finish();
+    let damaged_archive = has_archive_errors(&tar);
+    drop(callback);
+    unsafe {
+        let _ = tar.Close();
+    }
+    let failed = hr != S_OK || outcome.has_error || damaged_archive || budget.exceeded();
+    pipe.close_reader(failed);
+    Consumed::Done { hr, outcome, damaged_archive }
+}
+
+/// Extract a compressed TAR in one pass: the decompressor (this thread) feeds the TAR
+/// reader (a second thread) through an in-memory pipe. Returns the outer result as
+/// `Extract` would and the TAR result as `expand_inner` would.
+#[allow(clippy::too_many_arguments)]
+fn stream_compound_tar(
+    lib: &SevenZip,
+    outer: &IInArchive,
+    staging: &str,
+    plan: &ItemPlan,
+    cp: u32,
+    _strict: bool,
+    budget: Arc<OutputBudget>,
+    inner_limit: u64,
+) -> (windows::core::HRESULT, ExtractOutcome, InnerResult) {
+    let clean = ExtractOutcome::default;
+    let Some(tar) = lib.by_name("tar").and_then(|f| lib.create_configured_reader(&f.class_id, cp)) else {
+        return (S_OK, clean(), InnerResult::new(InnerKind::Failed, "inner_not_tar"));
+    };
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let deliver_name = format!(".unbox_deliver_{}_{stamp}", std::process::id());
+    let deliver_dir = format!("{}\\{deliver_name}", staging.trim_end_matches('\\'));
+    if std::fs::create_dir(&deliver_dir).is_err() {
+        return (S_OK, clean(), InnerResult::new(InnerKind::Failed, "cannot_create_inner_delivery_root"));
+    }
+    let Some(canonical) = resolve_canonical_directory(&deliver_dir) else {
+        let _ = std::fs::remove_dir_all(&deliver_dir);
+        return (S_OK, clean(), InnerResult::new(InnerKind::Failed, "cannot_resolve_inner_delivery_root"));
+    };
+
+    let pipe = Pipe::new();
+    let current = Arc::new(Mutex::new(String::new()));
+    let inner_budget = Arc::new(OutputBudget::new(inner_limit));
+    let consumer = {
+        let (tar, pipe, root, current, budget) = (Movable(tar), pipe.clone(), deliver_dir.clone(), current.clone(), inner_budget.clone());
+        std::thread::spawn(move || Movable(consume_tar(tar, pipe, root, canonical, current, budget)))
+    };
+    let progress = Arc::new(Progress::new(Phase::Outer, plan.all_sizes_known));
+    let (callback, shared) = StreamCallback::create(pipe.clone(), budget, progress, current, plan.declared_bytes);
+    let mut hr = unsafe { outer.Extract(std::ptr::null(), u32::MAX, 0, callback.as_raw()) };
+    pipe.close_writer(hr == S_OK && !shared.decoder_failed());
+    drop(callback);
+    let consumed = consumer.join().map(|c| c.0).unwrap_or(Consumed::Failed);
+    let mut outer_outcome = shared.outcome();
+
+    let mut result = InnerResult::new(InnerKind::Failed, "");
+    result.limit = inner_budget.limit();
+    result.written = inner_budget.used();
+    result.size_known = plan.all_sizes_known;
+    let consumer_failed = !matches!(&consumed, Consumed::Done { hr, outcome, damaged_archive }
+        if *hr == S_OK && !outcome.has_error && !damaged_archive)
+        || inner_budget.exceeded();
+    if consumer_failed && !shared.decoder_failed() {
+        // The decompressor only stopped because the TAR reader did: the TAR is at fault.
+        outer_outcome = ExtractOutcome { completed_bytes: outer_outcome.completed_bytes, ..Default::default() };
+        hr = S_OK;
+    }
+    let outer_failed = hr != S_OK || outer_outcome.has_error || outer_outcome.missing > 0;
+    match consumed {
+        _ if control().canceled() => result.kind = InnerKind::Canceled,
+        _ if outer_failed => {}
+        Consumed::NotTar => result.reason = "inner_not_tar".into(),
+        Consumed::Failed => result.reason = "corrupted_inner_archive".into(),
+        Consumed::Done { hr: inner_hr, outcome, damaged_archive } => {
+            result.reason = if inner_budget.exceeded() {
+                "output_budget_exceeded"
+            } else if is_disk_full(inner_hr, outcome.write_error) {
+                "insufficient_disk_space"
+            } else if outcome.crc_error {
+                "crc_error"
+            } else if outcome.data_error {
+                "data_error"
+            } else if outcome.unsupported {
+                "unsupported_method"
+            } else if outcome.write_error != 0 || outcome.has_error {
+                "extract_error"
+            } else if inner_hr != S_OK || damaged_archive {
+                "corrupted_inner_archive"
+            } else {
+                ""
+            }
+            .into();
+            result.total_items = outcome.seen;
+            result.policy_filtered = outcome.filtered;
+            result.unsafe_items = outcome.unsafe_count;
+            result.missing = outcome.missing;
+            result.completed = outcome.completed_bytes;
+            if result.reason.is_empty() {
+                result.kind = InnerKind::Success;
+                result.items = outcome.delivered;
+                result.delivery_root = deliver_name;
+            }
+        }
+    }
+    if result.kind != InnerKind::Success {
+        let _ = std::fs::remove_dir_all(&deliver_dir);
+    }
+    (hr, outer_outcome, result)
 }
 
 fn write_manifest(path: &str, delivery_root: &str, items: &[DeliveredItem]) -> bool {
@@ -833,22 +1020,34 @@ pub fn run(raw_args: &[OsString]) -> i32 {
         budget_bytes: budget_limit,
     });
 
-    let (callback, shared) = ExtractCallback::create(ExtractConfig {
-        archive: archive.clone(),
-        extraction_root: outer_root.clone(),
-        canonical_root,
-        target_paths: plan.target_paths.clone(),
-        to_extract: plan.to_extract.clone(),
-        total_bytes: plan.declared_bytes,
-        progress: Arc::new(Progress::new(Phase::Outer, plan.all_sizes_known)),
-        password: Some(password.clone()),
-        budget: budget.clone(),
-    });
-    let hr = unsafe { archive.Extract(std::ptr::null(), u32::MAX, 0, callback.as_raw()) };
-    let outcome = shared.finish();
+    // A .tar.gz (.tar.zst …) is decoded once: the TAR stream goes straight from the
+    // decompressor into the TAR reader, never written to disk.
+    let mut streamed_inner = None;
+    let (hr, outcome) = if compound_tar {
+        let inner_budget = if args.inner_budget != 0 { args.inner_budget } else { budget_limit };
+        let (hr, outcome, inner) =
+            stream_compound_tar(&lib, &archive, &staging, &plan, effective_cp, cp_explicit, budget.clone(), inner_budget);
+        streamed_inner = Some(inner);
+        (hr, outcome)
+    } else {
+        let (callback, shared) = ExtractCallback::create(ExtractConfig {
+            archive: archive.clone(),
+            extraction_root: outer_root.clone(),
+            canonical_root,
+            items: ItemSource::Planned { target_paths: plan.target_paths.clone(), to_extract: plan.to_extract.clone() },
+            total_bytes: plan.declared_bytes,
+            progress: Some(Arc::new(Progress::new(Phase::Outer, plan.all_sizes_known))),
+            current_name: None,
+            password: Some(password.clone()),
+            budget: budget.clone(),
+        });
+        let hr = unsafe { archive.Extract(std::ptr::null(), u32::MAX, 0, callback.as_raw()) };
+        let outcome = shared.finish();
+        drop(callback);
+        (hr, outcome)
+    };
 
     // Release every COM object and file handle before touching the file system.
-    drop(callback);
     close(&archive);
     drop(archive);
     let (opened_volumes, volume_identities) = {
@@ -914,13 +1113,20 @@ pub fn run(raw_args: &[OsString]) -> i32 {
     let mut total_items = count;
 
     if !hard_failure && needs_inner {
-        if delivered.len() == 1 && !delivered[0].is_dir {
-            let payload = delivered[0].disk_path.clone();
-            // The outer password (if any) is the likeliest one for the inner archive.
-            let inner_guesses = password_guesses(&password, &guesses);
-            let inner =
-                expand_inner(&lib, &staging, &payload, effective_cp, compound_tar, cp_explicit, args.inner_budget, inner_guesses, 0);
-            match inner.kind {
+        let inner = match streamed_inner.take() {
+            Some(inner) => Some((inner, None)),
+            None if delivered.len() == 1 && !delivered[0].is_dir => {
+                let payload = delivered[0].disk_path.clone();
+                // The outer password (if any) is the likeliest one for the inner archive.
+                let inner_guesses = password_guesses(&password, &guesses);
+                let inner =
+                    expand_inner(&lib, &staging, &payload, effective_cp, compound_tar, cp_explicit, args.inner_budget, inner_guesses, 0);
+                Some((inner, Some(payload)))
+            }
+            None => None,
+        };
+        match inner {
+            Some((inner, payload)) => match inner.kind {
                 InnerKind::Success => {
                     delivered = inner.items;
                     total_items = inner.total_items;
@@ -930,7 +1136,9 @@ pub fn run(raw_args: &[OsString]) -> i32 {
                     // Inner rejections and gaps must never be hidden by an outer success.
                     unsafe_items += inner.unsafe_items;
                     missing += inner.missing;
-                    let _ = std::fs::remove_file(&payload);
+                    if let Some(payload) = payload {
+                        let _ = std::fs::remove_file(&payload);
+                    }
                     let _ = std::fs::remove_dir_all(&outer_root);
                 }
                 InnerKind::Failed => {
@@ -939,7 +1147,7 @@ pub fn run(raw_args: &[OsString]) -> i32 {
                     phase = Phase::Inner;
                     limit = inner.limit;
                     written = inner.written;
-                    intermediate = delivered[0].size;
+                    intermediate = if payload.is_some() { delivered[0].size } else { completed };
                     size_known = inner.size_known;
                     delivered.clear();
                 }
@@ -948,13 +1156,13 @@ pub fn run(raw_args: &[OsString]) -> i32 {
                     return 0;
                 }
                 InnerKind::NotApplicable => delivery_root = OUTER_TMP.into(),
+            },
+            None if compound_tar => {
+                hard_failure = true;
+                reason = "inner_payload_missing".into();
+                delivered.clear();
             }
-        } else if compound_tar {
-            hard_failure = true;
-            reason = "inner_payload_missing".into();
-            delivered.clear();
-        } else {
-            delivery_root = OUTER_TMP.into();
+            None => delivery_root = OUTER_TMP.into(),
         }
     }
 

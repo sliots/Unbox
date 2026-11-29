@@ -114,6 +114,8 @@ enum Msg {
     Finalized(u64, FinalOutcome),
     SoundDone(bool),
     Stopped,
+    /// A status line from the completion thread.
+    Status(u64, String),
     /// Another Unbox handed over an archive.
     Queued(Job, Arc<queue::Offer>),
 }
@@ -406,6 +408,11 @@ impl Controller {
                 }
             }
             Msg::Stopped => self.task_done(),
+            Msg::Status(generation, text) => {
+                if generation == self.generation && !self.completed {
+                    self.set_status(&text);
+                }
+            }
             Msg::Queued(job, offer) => offer.answer(|| {
                 if !self.accepting {
                     return false;
@@ -939,8 +946,10 @@ impl Controller {
             plan: self.plan.clone().expect("plan"),
             manifest_path: self.manifest_path.clone(),
             recycle: self.ui().get_recycle_checked(),
+            status: None,
         };
         let generation = self.generation;
+        let request = FinalizeRequest { status: Some(Box::new(move |text| post(Msg::Status(generation, text)))), ..request };
         std::thread::spawn(move || {
             let outcome = finalize(request);
             post(Msg::Finalized(generation, outcome));
@@ -1265,11 +1274,12 @@ struct FinalizeRequest {
     plan: ExtractionPlan,
     manifest_path: String,
     recycle: bool,
+    status: Option<Box<dyn Fn(String) + Send + Sync>>,
 }
 
 /// Wait for the worker's exit code, check the finish report against it, then deliver.
 fn finalize(request: FinalizeRequest) -> FinalOutcome {
-    let FinalizeRequest { worker, report, budget_detail, plan, manifest_path, recycle } = request;
+    let FinalizeRequest { worker, report, budget_detail, plan, manifest_path, recycle, status } = request;
     let exit = worker.wait_exit(Duration::from_secs(15));
     if exit.is_none() {
         worker.send(&WorkerCommand::Cancel);
@@ -1322,6 +1332,7 @@ fn finalize(request: FinalizeRequest) -> FinalOutcome {
         manifest,
         recycle: recycle && !partial,
         volumes: ordered_volumes(&report.volume_identities, &report.opened_volumes),
+        status,
     });
     if !result.delivered {
         let mut detail = result.failure;

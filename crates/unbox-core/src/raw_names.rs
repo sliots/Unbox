@@ -35,8 +35,12 @@ pub fn looks_like_zip(path: &Path) -> bool {
 }
 
 pub fn looks_like_tar(path: &Path) -> bool {
-    let Some(hdr) = read_head(path, 512) else { return false };
-    &hdr[257..262] == b"ustar" || hdr.iter().all(|b| *b == 0) || tar_checksum_valid(&hdr)
+    read_head(path, 512).is_some_and(|hdr| is_tar_header(&hdr))
+}
+
+/// Whether the first 512 bytes of a stream look like a TAR header (or an empty TAR).
+pub fn is_tar_header(hdr: &[u8]) -> bool {
+    hdr.len() >= 512 && (&hdr[257..262] == b"ustar" || hdr[..512].iter().all(|b| *b == 0) || tar_checksum_valid(&hdr[..512]))
 }
 
 /// Formats that are ZIP files underneath but are documents or packages in their own
