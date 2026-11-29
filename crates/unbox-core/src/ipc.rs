@@ -61,6 +61,12 @@ pub enum WorkerEvent {
     Listing {
         items: Vec<ListItem>,
     },
+    /// A compression task wrote `path` (`files` files, `bytes` before compression).
+    Compressed {
+        path: String,
+        files: u32,
+        bytes: u64,
+    },
     PausedAck,
     ResumedAck,
     Canceled,

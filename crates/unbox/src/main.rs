@@ -6,6 +6,7 @@
 //! * `unbox --worker …` — the isolated extraction worker driven over stdin/stdout,
 //!   which hosts 7z.dll so a crash in a decoder can never take the UI down;
 //! * `unbox extract <archive>` — the same pipeline without a window;
+//! * `unbox --compress zip <item>` / `unbox compress …` — pack files into a new archive;
 //! * `unbox register | unregister | status` — per-user file associations;
 //! * `unbox settings | passwords` — switches (also in the right-click menu) and the
 //!   password book.
@@ -32,6 +33,10 @@ fn main() {
         "extract" => {
             win::attach_parent_console();
             app::extract_cli(&args[1..])
+        }
+        "compress" => {
+            win::attach_parent_console();
+            app::compress_cli(&args[1..])
         }
         "register" | "unregister" | "status" | "settings" | "passwords" | "--help" | "-h" | "help" | "--version" | "-V" => {
             win::attach_parent_console();

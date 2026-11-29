@@ -2,8 +2,11 @@
 //! directory, and reports progress and a delivery manifest to the UI process.
 
 mod callbacks;
+mod compress;
 mod control;
 mod sevenzip;
+
+pub use compress::CompressList;
 
 use crate::win::fs::{ensure_directory, resolve_canonical_directory, PinnedDirectories};
 use crate::win::{default_archive_code_page, disk_free, WinCodePages};
@@ -801,6 +804,9 @@ fn split_volumes(first: &str, leaf: &str) -> Result<Option<(Vec<String>, &'stati
 // ---------------------------------------------------------------------------
 
 pub fn run(raw_args: &[OsString]) -> i32 {
+    if raw_args.iter().any(|a| a == "--compress") {
+        return compress::run(raw_args);
+    }
     let Ok(args) = parse_args(raw_args) else {
         error("Invalid output budget", None);
         return 1;
@@ -1393,7 +1399,7 @@ fn remember_password(password: &ArchivePassword) {
 struct ComApartment;
 
 impl ComApartment {
-    fn init() -> Self {
+    pub(super) fn init() -> Self {
         unsafe {
             windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), windows_sys::Win32::System::Com::COINIT_MULTITHREADED as u32);
         }

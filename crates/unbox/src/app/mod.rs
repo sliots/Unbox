@@ -8,7 +8,7 @@ mod plan;
 mod queue;
 mod recycle;
 
-pub use headless::extract_cli;
+pub use headless::{compress_cli, extract_cli};
 
 use effects::{Taskbar, TaskbarState};
 use plan::ExtractionPlan;
@@ -16,6 +16,7 @@ use queue::Job;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -224,6 +225,8 @@ struct Controller {
     prompt: PromptCtx,
     /// A damaged archive's decoded part, waiting for "保留已解出的文件".
     salvage: Option<Box<Salvage>>,
+    /// A compression task's list file and unfinished archive, removed when it ends.
+    compress_files: Option<(PathBuf, PathBuf)>,
     /// The entries listed for picking, with the model shown.
     preview: Option<(unbox_core::preview::Preview, Rc<VecModel<PreviewRow>>)>,
 }
@@ -341,6 +344,9 @@ impl Controller {
     }
 
     fn show_path_info(&self, items: u32) {
+        if self.job.compress.is_some() {
+            return;
+        }
         if let Some(plan) = &self.plan {
             let target = if plan.here {
                 Path::new(&plan.parent).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| plan.parent.clone())
@@ -357,6 +363,20 @@ impl Controller {
     }
 
     fn start(&mut self) {
+        if self.job.compress.is_some() {
+            // Explorer starts one Unbox per selected item: give the others a moment to
+            // hand theirs over, then pack them all into one archive.
+            let task = self.task;
+            self.set_status("正在准备压缩…");
+            slint::Timer::single_shot(Duration::from_millis(700), move || {
+                with_controller(|c| {
+                    if c.task == task && !c.closing {
+                        c.start_compress();
+                    }
+                })
+            });
+            return;
+        }
         if !self.job.archive.is_file() {
             let path = self.job.archive.display().to_string();
             self.trigger_error("文件不存在", &path);
@@ -371,6 +391,80 @@ impl Controller {
         self.started = Instant::now();
         self.meter.reset(0.0, 0);
         self.spawn_worker();
+    }
+
+    fn start_compress(&mut self) {
+        // Items selected together arrive as separate jobs: fold them into this one.
+        let mut rest = VecDeque::new();
+        while let Some(job) = self.queue.pop_front() {
+            if self.job.packs_with(&job) {
+                self.job.with.push(job.archive);
+            } else {
+                rest.push_back(job);
+            }
+        }
+        self.queue = rest;
+        self.refresh_queue();
+        let mut items: Vec<PathBuf> = std::iter::once(self.job.archive.clone()).chain(self.job.with.iter().cloned()).collect();
+        items.sort();
+        items.dedup();
+        items.retain(|p| plan::exists(p));
+        let format = self.job.compress.clone().unwrap_or_else(|| "zip".into());
+        let Some(parent) = items.first().and_then(|p| p.parent()).map(Path::to_path_buf) else {
+            self.trigger_error("压缩失败", "要压缩的文件不存在。");
+            return;
+        };
+        let output = parent.join(compress_name(&items, &format));
+        let mut plan = ExtractionPlan::create(&items[0], None, false);
+        plan.final_dir = parent.to_string_lossy().into_owned();
+        self.plan = Some(plan);
+        let name = output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let prefix = self.queue_prefix();
+        self.ui().set_path_info(format!("{prefix}正在将 {} 个项目压缩为 {name}", items.len()).into());
+        self.set_status("正在压缩…");
+        self.started = Instant::now();
+        self.meter.reset(0.0, 0);
+
+        let token = plan::random_token();
+        let list = std::env::temp_dir().join(format!("unbox_compress_{token}.json"));
+        let temp = parent.join(format!(".unbox_compress_{token}.tmp"));
+        let written =
+            serde_json::to_vec(&crate::worker::CompressList { items }).ok().is_some_and(|data| std::fs::write(&list, data).is_ok());
+        if !written {
+            self.trigger_error("压缩失败", "无法写入临时文件列表。");
+            return;
+        }
+        self.compress_files = Some((list.clone(), temp.clone()));
+        self.generation += 1;
+        let mut command = vec![OsString::from("--compress"), format.into(), "--output".into(), output.into_os_string()];
+        command.extend(["--list".into(), list.into_os_string(), "--temp".into(), temp.into_os_string()]);
+        match spawn_process(&command, self.generation) {
+            Ok((worker, job, stdout, stderr)) => self.attach_worker(worker, job, stdout, stderr),
+            Err(e) => {
+                self.drop_compress_files();
+                self.trigger_error("压缩失败", &e.to_string());
+            }
+        }
+    }
+
+    /// The list file and the unfinished archive of a compression task.
+    fn drop_compress_files(&mut self) {
+        if let Some((list, temp)) = self.compress_files.take() {
+            let _ = std::fs::remove_file(list);
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+
+    fn on_compressed(&mut self, path: String, files: u32, bytes: u64) {
+        if let Some((list, _)) = self.compress_files.take() {
+            let _ = std::fs::remove_file(list);
+        }
+        self.finished_handled = true;
+        let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let final_dir = Path::new(&path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let notes = format!("已把 {files} 个文件（{}）压缩为 {name}（{}）", format_bytes(bytes), format_bytes(size));
+        self.on_finalized(FinalOutcome::Delivered { final_dir, notes, partial: false, recycle: None, spread: vec![path] });
     }
 
     fn spawn_worker(&mut self) {
@@ -399,31 +493,40 @@ impl Controller {
         );
 
         match result {
-            Ok((worker, job, stdout, stderr)) => {
-                let reader_worker = worker.clone();
-                std::thread::spawn(move || {
-                    let generation = reader_worker.generation;
-                    for line in BufReader::new(stdout).lines() {
-                        let Ok(line) = line else { break };
-                        if let Ok(event) = serde_json::from_str::<WorkerEvent>(line.trim()) {
-                            post(Msg::Event(generation, event));
-                        }
-                    }
-                    let code = reader_worker.wait_exit(Duration::from_secs(3600 * 24)).unwrap_or(-1);
-                    post(Msg::Exited(generation, code));
-                });
-                std::thread::spawn(move || {
-                    let _ = std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink());
-                });
-                self.worker = Some(worker);
-                self._job = Some(job);
-            }
+            Ok((worker, job, stdout, stderr)) => self.attach_worker(worker, job, stdout, stderr),
             Err(e) => {
                 plan.cleanup_staging();
                 remove_manifest(&self.manifest_path);
                 self.trigger_error("解压启动出错", &e.to_string());
             }
         }
+    }
+
+    /// Read the worker's events on a thread and keep its handles.
+    fn attach_worker(
+        &mut self,
+        worker: WorkerHandle,
+        job: crate::win::job::Job,
+        stdout: std::process::ChildStdout,
+        stderr: std::process::ChildStderr,
+    ) {
+        let reader_worker = worker.clone();
+        std::thread::spawn(move || {
+            let generation = reader_worker.generation;
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(event) = serde_json::from_str::<WorkerEvent>(line.trim()) {
+                    post(Msg::Event(generation, event));
+                }
+            }
+            let code = reader_worker.wait_exit(Duration::from_secs(3600 * 24)).unwrap_or(-1);
+            post(Msg::Exited(generation, code));
+        });
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink());
+        });
+        self.worker = Some(worker);
+        self._job = Some(job);
     }
 
     fn on_message(&mut self, msg: Msg) {
@@ -436,7 +539,9 @@ impl Controller {
             }
             Msg::Exited(generation, code) => {
                 if generation == self.generation && !self.finished_handled && !self.error_shown && !self.completed && !self.closing {
-                    self.trigger_error("解压中断", &format!("工作进程异常退出（退出代码 {code}）"));
+                    let title = if self.job.compress.is_some() { "压缩中断" } else { "解压中断" };
+                    self.drop_compress_files();
+                    self.trigger_error(title, &format!("工作进程异常退出（退出代码 {code}）"));
                 }
             }
             Msg::RetryPrepared(generation, report, prep) => {
@@ -454,7 +559,10 @@ impl Controller {
                     let _ = slint::quit_event_loop();
                 }
             }
-            Msg::Stopped => self.task_done(),
+            Msg::Stopped => {
+                self.drop_compress_files();
+                self.task_done();
+            }
             Msg::Status(generation, text) => {
                 if generation == self.generation && !self.completed {
                     self.set_status(&text);
@@ -490,7 +598,9 @@ impl Controller {
                 self.total_items = total_items;
                 self.total_bytes = total_bytes;
                 self.size_known = size_known;
-                self.show_path_info(total_items);
+                if self.job.compress.is_none() {
+                    self.show_path_info(total_items);
+                }
                 self.update_progress(None);
             }
             WorkerEvent::InvalidCharsFound { items } => self.ask_invalid_names(items),
@@ -518,6 +628,7 @@ impl Controller {
                 self.set_status(&format!("正在尝试密码 {tried}/{total}"));
             }
             WorkerEvent::Finished(report) => self.on_finished(report),
+            WorkerEvent::Compressed { path, files, bytes } => self.on_compressed(path, files, bytes),
             WorkerEvent::Canceled => self.request_close(),
             WorkerEvent::Error { message, error_reason } => {
                 let relocatable = error_reason.as_deref() == Some("insufficient_disk_space");
@@ -527,8 +638,12 @@ impl Controller {
                     Some(reason) => describe_failure(&reason, -1, "failed"),
                     None => message,
                 };
-                self.trigger_error("解压失败", &message);
-                self.ui().set_can_relocate(relocatable);
+                let compressing = self.job.compress.is_some();
+                if compressing {
+                    self.drop_compress_files();
+                }
+                self.trigger_error(if compressing { "压缩失败" } else { "解压失败" }, &message);
+                self.ui().set_can_relocate(relocatable && !compressing);
             }
             WorkerEvent::PausedAck | WorkerEvent::ResumedAck => {}
         }
@@ -1189,6 +1304,7 @@ impl Controller {
         self.prompt = PromptCtx::None;
         self.salvage = None;
         self.preview = None;
+        self.drop_compress_files();
         self.wants_attention = false;
         let ui = self.ui();
         ui.set_salvage_label(SharedString::default());
@@ -1198,6 +1314,7 @@ impl Controller {
         ui.set_can_open_folder(false);
         ui.set_can_copy_details(false);
         ui.set_can_relocate(false);
+        ui.set_compressing(self.job.compress.is_some());
         ui.set_controls_enabled(true);
         ui.set_indeterminate(true);
         ui.set_progress(0.0);
@@ -1278,31 +1395,11 @@ impl Controller {
 
 type Spawned = (WorkerHandle, crate::win::job::Job, std::process::ChildStdout, std::process::ChildStderr);
 
-/// Start `unbox --worker --managed …` inside a kill-on-close job and send `start`.
-fn spawn_worker_process(
-    plan: &ExtractionPlan,
-    manifest: &str,
-    code_page: u32,
-    attempt: Attempt,
-    generation: u64,
-    preview: bool,
-) -> std::io::Result<Spawned> {
+/// Start `unbox --worker --managed <args>` inside a kill-on-close job and send `start`.
+fn spawn_process(args: &[OsString], generation: u64) -> std::io::Result<Spawned> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
-    command.arg("--worker").arg("--managed");
-    command.arg("--archive").arg(&plan.source).arg("--staging").arg(&plan.staging).arg("--manifest").arg(manifest);
-    if code_page != 0 {
-        command.arg("--cp").arg(code_page.to_string());
-    }
-    if let Some(limit) = attempt.outer_limit {
-        command.arg("--max-output-bytes").arg(limit.to_string());
-    }
-    if let Some(limit) = attempt.inner_limit {
-        command.arg("--max-inner-output-bytes").arg(limit.to_string());
-    }
-    if preview {
-        command.arg("--preview");
-    }
+    command.arg("--worker").arg("--managed").args(args);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let job = crate::win::job::Job::new()?;
@@ -1317,6 +1414,44 @@ fn spawn_worker_process(
     let worker = WorkerHandle { generation, child: Arc::new(Mutex::new(child)), stdin: Arc::new(Mutex::new(stdin)) };
     worker.send(&WorkerCommand::Start);
     Ok((worker, job, stdout, stderr))
+}
+
+/// The new archive's name: the one item's name, or the folder's for several.
+fn compress_name(items: &[PathBuf], format: &str) -> String {
+    let ext = if format == "7z" { "7z" } else { "zip" };
+    let base = match items {
+        [one] if one.is_dir() => one.file_name().map(|n| n.to_string_lossy().into_owned()),
+        [one] => one.file_stem().map(|n| n.to_string_lossy().into_owned()),
+        [first, ..] => first.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()),
+        [] => None,
+    };
+    format!("{}.{ext}", base.filter(|b| !b.is_empty()).unwrap_or_else(|| "压缩文件".into()))
+}
+
+/// Start the extraction worker for `plan`.
+fn spawn_worker_process(
+    plan: &ExtractionPlan,
+    manifest: &str,
+    code_page: u32,
+    attempt: Attempt,
+    generation: u64,
+    preview: bool,
+) -> std::io::Result<Spawned> {
+    let mut args: Vec<OsString> = vec!["--archive".into(), (&plan.source).into(), "--staging".into(), (&plan.staging).into()];
+    args.extend(["--manifest".into(), manifest.into()]);
+    if code_page != 0 {
+        args.extend(["--cp".into(), code_page.to_string().into()]);
+    }
+    if let Some(limit) = attempt.outer_limit {
+        args.extend(["--max-output-bytes".into(), limit.to_string().into()]);
+    }
+    if let Some(limit) = attempt.inner_limit {
+        args.extend(["--max-inner-output-bytes".into(), limit.to_string().into()]);
+    }
+    if preview {
+        args.push("--preview".into());
+    }
+    spawn_process(&args, generation)
 }
 
 fn preview_row(view: unbox_core::preview::RowView) -> PreviewRow {
@@ -1334,6 +1469,14 @@ fn preview_row(view: unbox_core::preview::RowView) -> PreviewRow {
 /// is not the usual folder.
 fn job_label(job: &Job) -> SharedString {
     let name = job.archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(format) = &job.compress {
+        return format!(
+            "压缩 {name}{} 为 {}",
+            if job.with.is_empty() { String::new() } else { format!(" 等 {} 项", job.with.len() + 1) },
+            format.to_uppercase()
+        )
+        .into();
+    }
     match (&job.to, job.here) {
         (Some(to), _) => format!("{name} → {}", to.display()).into(),
         (None, true) => format!("{name}（解压到当前文件夹）").into(),
@@ -1590,18 +1733,22 @@ fn pick_archive() -> Option<PathBuf> {
 fn parse_job(args: &[std::ffi::OsString]) -> Option<Job> {
     // Holding Shift while opening an archive lists its entries first.
     let shift = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) } < 0; // VK_SHIFT
-    let mut job = Job { archive: PathBuf::new(), here: false, to: None, preview: shift };
+    let mut job = Job { archive: PathBuf::new(), here: false, to: None, preview: shift, compress: None, with: Vec::new() };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
             Some("--here") => job.here = true,
             Some("--preview") => job.preview = true,
+            Some("--compress") => job.compress = iter.next().map(|f| f.to_string_lossy().to_lowercase()),
             Some("--to") => job.to = iter.next().map(PathBuf::from),
             _ if job.archive.as_os_str().is_empty() => job.archive = PathBuf::from(arg),
             _ => {}
         }
     }
     if job.archive.as_os_str().is_empty() {
+        if job.compress.is_some() {
+            return None;
+        }
         job.archive = pick_archive()?;
     }
     Some(job)
@@ -1659,6 +1806,7 @@ fn run_window(job: Job, accepting: bool) -> i32 {
         }
     };
     ui.set_expanded(settings.is_details_expanded);
+    ui.set_compressing(job.compress.is_some());
     ui.set_recycle_checked(settings.recycle_on_success);
     ui.set_rounded(effects::is_windows_11());
 
@@ -1700,6 +1848,7 @@ fn run_window(job: Job, accepting: bool) -> i32 {
         prompt: PromptCtx::None,
         salvage: None,
         preview: None,
+        compress_files: None,
         shown: false,
         last_taskbar: (TaskbarState::None, 0.0),
         wants_attention: false,

@@ -26,6 +26,7 @@ pub const VT_BOOL: u16 = 11;
 pub const VT_BSTR: u16 = 8;
 pub const VT_UI4: u16 = 19;
 pub const VT_UI8: u16 = 21;
+pub const VT_FILETIME: u16 = 64;
 
 #[repr(C)]
 pub struct PropVariant {
@@ -89,6 +90,22 @@ impl PropVariant {
         self.data[0] = value as u64;
     }
 
+    pub fn set_u64(&mut self, value: u64) {
+        self.vt = VT_UI8;
+        self.data[0] = value;
+    }
+
+    pub fn set_bool(&mut self, value: bool) {
+        self.vt = VT_BOOL;
+        self.data[0] = if value { 0xFFFF } else { 0 };
+    }
+
+    /// A FILETIME (100 ns ticks since 1601).
+    pub fn set_filetime(&mut self, ticks: u64) {
+        self.vt = VT_FILETIME;
+        self.data[0] = ticks;
+    }
+
     /// Store `text` as a BSTR owned by the variant.
     pub fn set_string(&mut self, text: &str) {
         let wide: Vec<u16> = text.encode_utf16().collect();
@@ -130,6 +147,12 @@ pub unsafe trait ISequentialOutStream: IUnknown {
 #[interface("23170F69-40C1-278A-0000-000300030000")]
 pub unsafe trait IInStream: ISequentialInStream {
     pub unsafe fn Seek(&self, offset: i64, origin: u32, new_position: *mut u64) -> HRESULT;
+}
+
+#[interface("23170F69-40C1-278A-0000-000300040000")]
+pub unsafe trait IOutStream: ISequentialOutStream {
+    pub unsafe fn Seek(&self, offset: i64, origin: u32, new_position: *mut u64) -> HRESULT;
+    pub unsafe fn SetSize(&self, size: u64) -> HRESULT;
 }
 
 #[interface("23170F69-40C1-278A-0000-000300060000")]
@@ -192,11 +215,33 @@ pub unsafe trait IArchiveOpenSeq: IUnknown {
     pub unsafe fn OpenSeq(&self, stream: *mut c_void) -> HRESULT;
 }
 
+#[interface("23170F69-40C1-278A-0000-000600A00000")]
+pub unsafe trait IOutArchive: IUnknown {
+    pub unsafe fn UpdateItems(&self, out_stream: *mut c_void, count: u32, callback: *mut c_void) -> HRESULT;
+    pub unsafe fn GetFileTimeType(&self, kind: *mut u32) -> HRESULT;
+}
+
+/// `IArchiveUpdateCallback` with its `IProgress` base flattened into one vtable.
+#[interface("23170F69-40C1-278A-0000-000600800000")]
+pub unsafe trait IArchiveUpdateCallback: IUnknown {
+    pub unsafe fn SetTotal(&self, total: u64) -> HRESULT;
+    pub unsafe fn SetCompleted(&self, complete: *const u64) -> HRESULT;
+    pub unsafe fn GetUpdateItemInfo(&self, index: u32, new_data: *mut i32, new_props: *mut i32, index_in_archive: *mut u32) -> HRESULT;
+    pub unsafe fn GetProperty(&self, index: u32, prop_id: u32, value: *mut PropVariant) -> HRESULT;
+    pub unsafe fn GetStream(&self, index: u32, stream: *mut *mut c_void) -> HRESULT;
+    pub unsafe fn SetOperationResult(&self, result: i32) -> HRESULT;
+}
+
 pub mod prop {
     pub const PATH: u32 = 3;
     pub const NAME: u32 = 4;
     pub const IS_DIR: u32 = 6;
     pub const SIZE: u32 = 7;
+    pub const ATTRIB: u32 = 9;
+    pub const CTIME: u32 = 10;
+    pub const ATIME: u32 = 11;
+    pub const MTIME: u32 = 12;
+    pub const IS_ANTI: u32 = 21;
     pub const SOLID: u32 = 13;
     pub const ENCRYPTED: u32 = 15;
     pub const SYM_LINK: u32 = 54;
@@ -338,6 +383,12 @@ impl SevenZip {
         let mut raw = std::ptr::null_mut();
         let hr = unsafe { (self.create_object)(class_id, &IInArchive::IID, &mut raw) };
         (hr.is_ok() && !raw.is_null()).then(|| unsafe { IInArchive::from_raw(raw) })
+    }
+
+    pub fn create_writer(&self, class_id: &GUID) -> Option<IOutArchive> {
+        let mut raw = std::ptr::null_mut();
+        let hr = unsafe { (self.create_object)(class_id, &IOutArchive::IID, &mut raw) };
+        (hr.is_ok() && !raw.is_null()).then(|| unsafe { IOutArchive::from_raw(raw) })
     }
 
     /// A reader with the code page and the decoder thread count set. Each property is

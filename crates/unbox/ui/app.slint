@@ -411,6 +411,8 @@ export component AppWindow inherits Window {
     in property <string> prompt-dismiss: "取消";
     in property <bool> can-copy-details;
     in property <bool> can-relocate;
+    // A compression task: no "move to the Recycle Bin" option.
+    in property <bool> compressing;
     // Archives waiting after the current one (the queue), and whether the list is open.
     in property <[string]> queue-names;
     in-out property <bool> queue-expanded;
@@ -729,7 +731,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    if !root.finished: VerticalLayout {
+                    if !root.finished && !root.compressing: VerticalLayout {
                         alignment: center;
                         Check {
                             text: "解压完成后移入回收站";

@@ -242,6 +242,30 @@ Check 'extract into another folder' {
     Assert-NoLeftovers $dest
 }
 
+foreach ($format in 'zip', '7z') {
+    Check "compress a folder and loose files to $format, then extract it again" {
+        $dir = Join-Path $work "pack-$format"
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        Copy-Item -LiteralPath (Join-Path $src '中文目录') -Destination $dir -Recurse
+        Copy-Item -LiteralPath (Join-Path $src 'root.txt') -Destination $dir
+        $r = Invoke-Unbox @('compress', '--format', $format, (Join-Path $dir '中文目录'))
+        Assert ($r.Code -eq 0) "exit $($r.Code): $($r.Err)"
+        Assert ($r.Out -eq (Join-Path $dir "中文目录.$format")) "archive was '$($r.Out)'"
+        $r2 = Invoke-Unbox @('compress', '--format', $format, (Join-Path $dir '中文目录'), (Join-Path $dir 'root.txt'))
+        Assert ($r2.Code -eq 0) "exit $($r2.Code): $($r2.Err)"
+        Assert ($r2.Out -eq (Join-Path $dir "pack-$format.$format")) "archive was '$($r2.Out)'"
+        Assert (-not @(Get-ChildItem -LiteralPath $dir -Force -Filter '.unbox_compress_*')) 'temporary file left behind'
+        $out = Join-Path $work "unpacked-$format"
+        New-Item -ItemType Directory -Path $out | Out-Null
+        $x = Invoke-Unbox @('extract', $r2.Out, '--to', $out)
+        Assert ($x.Code -eq 0) "extract exit $($x.Code): $($x.Err)"
+        $a = (Get-FileHash (Join-Path $src '中文目录\深层\data.bin')).Hash
+        $b = (Get-FileHash (Join-Path $x.Out '中文目录\深层\data.bin')).Hash
+        Assert ($a -eq $b) "content mismatch: $(Get-ChildItem -Recurse -Name $out | Out-String)"
+        Assert ((Get-Content -LiteralPath (Join-Path $x.Out 'root.txt') -Raw).Trim() -eq 'root') 'root.txt mismatch'
+    }
+}
+
 # Encrypted archives need the 7-Zip command line (preinstalled on GitHub's Windows images).
 $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
 function New-Encrypted([string]$Archive, [string]$Password, [string[]]$Switches) {
@@ -509,11 +533,20 @@ Check 'register / status / unregister' {
     Invoke-Unbox @('settings', 'toggle', 'PlaySound') | Out-Null
     Assert ((& $label) -eq $before) 'label did not switch back'
     Assert (-not (Test-Path 'HKCU:\Software\Classes\SystemFileAssociations\.7z\shell\Unbox.ExtractHere')) 'legacy verb left behind'
+    foreach ($item in '3preview', '4zip', '5sevenzip') {
+        Assert (Test-Path "HKCU:\Software\Classes\Unbox.Menu.Archive\shell\$item\command") "archive menu lacks $item"
+    }
+    $zipVerb = (Get-ItemProperty 'HKCU:\Software\Classes\Unbox.Menu.Any\shell\4zip\command').'(default)'
+    Assert ($zipVerb -match 'unbox\.exe" --compress zip "%1"$') "compress verb: $zipVerb"
+    foreach ($key in 'HKCU:\Software\Classes\*\shell\Unbox', 'HKCU:\Software\Classes\Directory\shell\Unbox') {
+        Assert ((Get-ItemProperty -LiteralPath $key).ExtendedSubCommandsKey -eq 'Unbox.Menu.Any') "no menu at $key"
+    }
     $u = Invoke-Unbox @('unregister')
     Assert ($u.Code -eq 0) "unregister exit $($u.Code): $($u.Err)"
     Assert (-not (Test-Path 'HKCU:\Software\Classes\Unbox.7z')) 'ProgID left behind'
     Assert (-not (Test-Path $menu)) 'context menu left behind'
     Assert (-not (Test-Path 'HKCU:\Software\Classes\Unbox.Menu.Archive')) 'menu items left behind'
+    Assert (-not (Test-Path -LiteralPath 'HKCU:\Software\Classes\*\shell\Unbox')) 'file menu left behind'
 }
 
 Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

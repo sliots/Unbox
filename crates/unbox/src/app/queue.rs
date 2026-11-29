@@ -32,6 +32,19 @@ pub struct Job {
     /// List the entries first and extract only the ones picked.
     #[serde(default)]
     pub preview: bool,
+    /// Not an extraction: pack `archive` (and `with`) into a new `zip` / `7z` archive.
+    #[serde(default)]
+    pub compress: Option<String>,
+    /// More items packed into the same archive (selected together in Explorer).
+    #[serde(default)]
+    pub with: Vec<PathBuf>,
+}
+
+impl Job {
+    /// Compression jobs started from one multi-selection: same format, same folder.
+    pub fn packs_with(&self, other: &Job) -> bool {
+        self.compress.is_some() && self.compress == other.compress && self.archive.parent() == other.archive.parent()
+    }
 }
 
 const ACCEPTED: u8 = 1;

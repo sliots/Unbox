@@ -53,11 +53,33 @@ const MENU_VERB: &str = "Unbox";
 /// Verbs of Unbox 2.0.9 – 2.0.12 (two top-level entries), removed on register.
 const LEGACY_VERBS: [&str; 2] = ["Unbox.Extract", "Unbox.ExtractHere"];
 const ARCHIVE_MENU: &str = "Unbox.Menu.Archive";
+/// Every other file and folder: compression only.
+const ANY_MENU: &str = "Unbox.Menu.Any";
+/// Keys (below `Software\Classes`) carrying the menu for every file and every folder.
+/// An archive gets the archive menu instead: the verb of its own extension comes first
+/// and Explorer shows one verb per name.
+const ANY_KEYS: [&str; 2] = [r"*\shell\Unbox", r"Directory\shell\Unbox"];
 const SETTINGS_MENU: &str = "Unbox.Menu.Settings";
 
 /// Sub-items: key (sorted by name in the menu), label, arguments before "%1", and
 /// whether a separator goes above.
-const ARCHIVE_ITEMS: &[(&str, &str, &str, bool)] = &[("1extract", "解压", "", false), ("2here", "解压到当前文件夹", "--here", false)];
+const ARCHIVE_ITEMS: &[(&str, &str, &str, bool)] = &[
+    ("1extract", "解压", "", false),
+    ("2here", "解压到当前文件夹", "--here", false),
+    ("3preview", "选择要解压的文件…", "--preview", false),
+    ("4zip", "压缩为 ZIP", "--compress zip", true),
+    ("5sevenzip", "压缩为 7Z", "--compress 7z", false),
+];
+
+const ANY_ITEMS: &[(&str, &str, &str, bool)] =
+    &[("4zip", "压缩为 ZIP", "--compress zip", false), ("5sevenzip", "压缩为 7Z", "--compress 7z", false)];
+
+fn write_cascade(key: &RegKey, exe: &Path, menu: &str) -> std::io::Result<()> {
+    key.set_value("MUIVerb", &"Unbox")?;
+    key.set_value("Icon", &format!("\"{}\",0", exe.display()))?;
+    key.set_value("MultiSelectModel", &"Player")?;
+    key.set_value("ExtendedSubCommandsKey", &menu)
+}
 
 /// The settings sub-menu entry shown at the bottom of each menu.
 const SETTINGS_ITEM: &str = "9settings";
@@ -178,12 +200,15 @@ pub fn register(exe: &Path) -> std::io::Result<usize> {
             let _ = classes.delete_subkey_all(menu_key(&format.suffix, verb));
         }
         let (key, _) = classes.create_subkey(menu_key(&format.suffix, MENU_VERB))?;
-        key.set_value("MUIVerb", &"Unbox")?;
-        key.set_value("Icon", &format!("\"{exe_text}\",0"))?;
-        key.set_value("ExtendedSubCommandsKey", &ARCHIVE_MENU)?;
+        write_cascade(&key, exe, ARCHIVE_MENU)?;
         count += 1;
     }
     write_items(&classes, ARCHIVE_MENU, exe, ARCHIVE_ITEMS)?;
+    write_items(&classes, ANY_MENU, exe, ANY_ITEMS)?;
+    for path in ANY_KEYS {
+        let (key, _) = classes.create_subkey(path)?;
+        write_cascade(&key, exe, ANY_MENU)?;
+    }
     write_settings_menu(&classes, exe, &UserSettings::load(&crate::app::settings_path()))?;
     notify_shell();
     Ok(count)
@@ -270,7 +295,18 @@ pub fn unregister() -> Vec<String> {
             let _ = hkcu.delete_subkey_all(format!(r"Software\{id}"));
         }
     }
-    for menu in [ARCHIVE_MENU, SETTINGS_MENU] {
+    for path in ANY_KEYS {
+        let ours = classes
+            .open_subkey(path)
+            .and_then(|k| k.get_value::<String, _>("ExtendedSubCommandsKey"))
+            .is_ok_and(|v| v.starts_with("Unbox.Menu."));
+        if ours {
+            if let Err(e) = classes.delete_subkey_all(path) {
+                failures.push(format!("{path} - {e}"));
+            }
+        }
+    }
+    for menu in [ARCHIVE_MENU, ANY_MENU, SETTINGS_MENU] {
         if let Err(e) = classes.delete_subkey_all(menu) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 failures.push(format!("{menu} - {e}"));
@@ -318,7 +354,12 @@ pub fn status(exe: &Path) -> String {
             .and_then(|k| k.get_value::<String, _>(""))
             .is_ok_and(|c| c == verb_command(exe, args))
     });
-    let ok = ok && menu_ok;
+    let any_ok = ANY_KEYS.iter().all(|path| {
+        hkcu.open_subkey(format!(r"Software\Classes\{path}"))
+            .and_then(|k| k.get_value::<String, _>("ExtendedSubCommandsKey"))
+            .is_ok_and(|v| v == ANY_MENU)
+    });
+    let ok = ok && menu_ok && any_ok;
     if ok && registered.as_deref() == Some(CAPABILITIES) {
         format!("完整登记（{total} 项，含右键菜单）")
     } else {
@@ -343,10 +384,14 @@ const HELP: &str = "Unbox — 双击即解压
                            --here 直接解压到当前文件夹，--to 解压到指定文件夹；
                            --preview（或按住 Shift 打开）先列出内容，只解压勾选的文件；
                            同时打开多个压缩包时在同一个窗口里依次解压
+  unbox --compress zip|7z <文件或文件夹>
+                           在窗口中压缩（右键“压缩为 ZIP / 7Z”）；同时选中的多项压成一个包
   unbox register [--no-settings]
                            为当前用户登记文件关联，并打开“默认应用”设置
   unbox unregister         移除当前用户的 Unbox 文件关联
   unbox status             查看关联状态
+  unbox compress [--format zip|7z] [--output <文件>] <文件或文件夹>...
+                           无窗口压缩，成功时输出压缩包路径（右键菜单“压缩为 ZIP / 7Z”使用窗口）
   unbox extract <压缩包> [--password <密码>] [--skip-invalid] [--cp <代码页>] [--recycle] [--here] [--to <文件夹>]
                            [--salvage] [--only <文字>]
                            无窗口解压，成功时输出目标目录（退出码 0 成功 / 2 部分完成 / 1 失败）

@@ -591,7 +591,7 @@ impl Progress {
         self
     }
 
-    fn report(&self, file: &str, completed: u64, total: u64) {
+    pub fn report(&self, file: &str, completed: u64, total: u64) {
         let mut last = self.last.lock().unwrap();
         let now = Instant::now();
         let due = last.is_none_or(|t| now.duration_since(t).as_millis() >= 30);
